@@ -19,8 +19,10 @@ import (
 
 type daemonOptions struct {
 	socket        string
+	hcPath        string
+	session       string
 	namespace     string
-	pane          string
+	terminal      string
 	sessionGrace  time.Duration
 	commandMaxAge time.Duration
 	flushTimeout  time.Duration
@@ -70,11 +72,13 @@ func runDaemon(ctx context.Context, source herdr.Source, options daemonOptions) 
 	}
 	logger.Info("Outpost Herdr daemon started", "namespace", options.namespace)
 	watched := scopedSource{
-		Source: source, namespace: options.namespace, pane: options.pane,
+		Source: source, namespace: options.namespace, terminal: options.terminal,
 		localSessions: sink.SetLocalSessions, transcriptSessions: conversations.UpdateSessions,
 	}
 	bridge := adapter.New(watched, sink, options.namespace)
 	bridge.SessionGracePeriod = options.sessionGrace
+	bridge.DeliveryAdapter = true
+	bridge.Logger = logger
 	bridge.PreviouslyLive = previouslyLive
 	bridge.MessageDelivered = conversations.Delivered
 	adapterCtx, cancelAdapter := context.WithCancel(ctx)
@@ -116,20 +120,20 @@ func runDaemon(ctx context.Context, source herdr.Source, options daemonOptions) 
 	return errors.Join(result, transcriptErr, flushErr)
 }
 
-// scopedSource exposes only the selected local agents and updates the command
-// ownership map before the adapter consumes each authoritative snapshot.
+// scopedSource exposes only the selected terminal (or all of them) and updates
+// the command ownership map before the adapter consumes each authoritative snapshot.
 // Controls still delegate to the original Source and retain GetAgent revalidation.
 type scopedSource struct {
 	herdr.Source
 	namespace          string
-	pane               string
+	terminal           string
 	localSessions      func([]string)
 	transcriptSessions func([]herdr.Agent)
 }
 
 func (s scopedSource) Watch(ctx context.Context, consume func(herdr.Snapshot) error) error {
 	return s.Source.Watch(ctx, func(snapshot herdr.Snapshot) error {
-		snapshot = scopeSnapshot(snapshot, s.pane)
+		snapshot = scopeSnapshot(snapshot, s.terminal)
 		if s.localSessions != nil {
 			ids := make([]string, 0, len(snapshot.Agents))
 			for _, agent := range snapshot.Agents {
@@ -154,22 +158,16 @@ func (s scopedSource) Watch(ctx context.Context, consume func(herdr.Snapshot) er
 	})
 }
 
-func scopeSnapshot(snapshot herdr.Snapshot, pane string) herdr.Snapshot {
-	if pane == "" {
+func scopeSnapshot(snapshot herdr.Snapshot, terminal string) herdr.Snapshot {
+	if terminal == "" {
 		return snapshot
 	}
 	agents := make([]herdr.Agent, 0, 1)
 	for _, agent := range snapshot.Agents {
-		if agent.PaneID == pane {
+		if agent.TerminalID == terminal {
 			agents = append(agents, agent)
 		}
 	}
-	panes := make([]herdr.Pane, 0, 1)
-	for _, candidate := range snapshot.Panes {
-		if candidate.PaneID == pane {
-			panes = append(panes, candidate)
-		}
-	}
-	snapshot.Agents, snapshot.Panes = agents, panes
+	snapshot.Agents = agents
 	return snapshot
 }

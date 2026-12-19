@@ -1,9 +1,20 @@
+// Package herdr defines the adapter's terminal-agent domain model. The hc
+// package translates herdr-core terminals into these types; nothing here knows
+// about the wire protocol.
 package herdr
 
-import "context"
+import (
+	"context"
+	"errors"
+)
 
-// SessionRef is the agent-reported identity. Only kind "id" is a native ID;
-// kind "path" identifies a transcript path rather than a globally unique ID.
+// ErrRejected marks a control request that herdr-core refused or could not
+// apply (unknown terminal, blocked terminal, unreachable machine). It is a
+// per-command failure, not evidence that the transport is broken.
+var ErrRejected = errors.New("herdr-core rejected the request")
+
+// SessionRef is the transcript source of an agent. Kind "id" names a native
+// conversation ID (Claude, Codex); kind "path" names a transcript file (Pi).
 type SessionRef struct {
 	Source string `json:"source"`
 	Agent  string `json:"agent"`
@@ -11,51 +22,42 @@ type SessionRef struct {
 	Value  string `json:"value"`
 }
 
-// Agent contains the public agent fields used by the bridge. Nullable wire
-// strings decode to the zero value; an absent session remains nil.
+// Agent is one live, status-reporting terminal (OSC 7501). PaneID and TerminalID
+// both carry the hc address, such as "t7" or "macbook-air/t2".
 type Agent struct {
-	PaneID                string      `json:"pane_id"`
-	WorkspaceID           string      `json:"workspace_id"`
-	TabID                 string      `json:"tab_id"`
-	TerminalID            string      `json:"terminal_id"`
-	Agent                 string      `json:"agent"`
-	AgentStatus           string      `json:"agent_status"`
-	Cwd                   string      `json:"cwd"`
-	ForegroundCwd         string      `json:"foreground_cwd"`
-	Name                  string      `json:"name"`
-	DisplayAgent          string      `json:"display_agent"`
-	Title                 string      `json:"title"`
-	TerminalTitle         string      `json:"terminal_title"`
-	TerminalTitleStripped string      `json:"terminal_title_stripped"`
-	AgentSession          *SessionRef `json:"agent_session"`
-	Revision              uint64      `json:"revision"`
+	PaneID      string `json:"pane_id"`
+	TerminalID  string `json:"terminal_id"`
+	CoreID      string `json:"core_id,omitempty"`
+	Machine     string `json:"machine,omitempty"`
+	Agent       string `json:"agent"`
+	AgentStatus string `json:"agent_status"`
+	StatusMsg   string `json:"status_msg,omitempty"`
+	StatusKind  string `json:"status_kind,omitempty"`
+	Turn        uint64 `json:"turn,omitempty"`
+
+	Cwd                   string `json:"cwd"`
+	ForegroundCwd         string `json:"foreground_cwd"`
+	Name                  string `json:"name"`
+	DisplayAgent          string `json:"display_agent"`
+	Title                 string `json:"title"`
+	TerminalTitle         string `json:"terminal_title"`
+	TerminalTitleStripped string `json:"terminal_title_stripped"`
+
+	// NativeID is the harness's own conversation ID when it was resolved. It
+	// wins over every fallback identity. AgentSession is the transcript source.
+	NativeID     string      `json:"native_id,omitempty"`
+	AgentSession *SessionRef `json:"agent_session"`
+	// NativePending reports that the harness has a resolver but it has not
+	// found an ID yet, so a fallback identity should wait out the grace period.
+	NativePending bool `json:"native_pending,omitempty"`
+	// Remote agents live on an SSH-connected machine; their transcripts are not
+	// readable by this process.
+	Remote bool `json:"remote,omitempty"`
 }
 
-// Pane retains terminal identity even before an agent is detected.
-type Pane struct {
-	PaneID                string      `json:"pane_id"`
-	WorkspaceID           string      `json:"workspace_id"`
-	TabID                 string      `json:"tab_id"`
-	TerminalID            string      `json:"terminal_id"`
-	Agent                 string      `json:"agent"`
-	AgentStatus           string      `json:"agent_status"`
-	Cwd                   string      `json:"cwd"`
-	ForegroundCwd         string      `json:"foreground_cwd"`
-	Label                 string      `json:"label"`
-	DisplayAgent          string      `json:"display_agent"`
-	Title                 string      `json:"title"`
-	TerminalTitle         string      `json:"terminal_title"`
-	TerminalTitleStripped string      `json:"terminal_title_stripped"`
-	AgentSession          *SessionRef `json:"agent_session"`
-	Revision              uint64      `json:"revision"`
-}
-
-// Snapshot is authoritative current state, not an event-history boundary.
+// Snapshot is the authoritative current set of agents.
 type Snapshot struct {
-	Version  string  `json:"version"`
-	Protocol int     `json:"protocol"`
-	Agents   []Agent `json:"agents"`
-	Panes    []Pane  `json:"panes"`
+	Agents []Agent `json:"agents"`
 }
 
 // Source separates the adapter from transport and permits fake-backed tests.
@@ -63,5 +65,7 @@ type Source interface {
 	Watch(context.Context, func(Snapshot) error) error
 	GetAgent(context.Context, string) (Agent, error)
 	Prompt(context.Context, string, string) error
-	SendKeys(context.Context, string, ...string) error
+	Interrupt(context.Context, string) error
+	// Read returns the terminal's current screen text.
+	Read(context.Context, string) (string, error)
 }

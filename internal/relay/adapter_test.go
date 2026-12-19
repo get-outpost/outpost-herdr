@@ -84,11 +84,13 @@ func (s *fakeSource) Prompt(_ context.Context, pane, text string) error {
 	return s.promptErr
 }
 
-func (s *fakeSource) SendKeys(_ context.Context, pane string, keys ...string) error {
+func (s *fakeSource) Interrupt(_ context.Context, pane string) error {
 	cursor, _ := s.state.Cursor()
-	s.actions <- fakeAction{pane: pane, keys: append([]string(nil), keys...), cursor: cursor}
+	s.actions <- fakeAction{pane: pane, keys: []string{"interrupt"}, cursor: cursor}
 	return nil
 }
+
+func (s *fakeSource) Read(context.Context, string) (string, error) { return "", nil }
 
 func (s *fakeSource) apply(t *testing.T, agents ...herdr.Agent) {
 	t.Helper()
@@ -156,7 +158,7 @@ func TestSDKCommandsReachRealAdapterAndRestartReconcilesMissingSessions(t *testi
 	}
 	sendFrame(t, conn, command(22, outpost.CommandInterrupt, "native"))
 	interrupt := receive(t, source.actions)
-	if interrupt.pane != "fake-pane" || !reflect.DeepEqual(interrupt.keys, []string{"esc"}) || interrupt.cursor != 22 {
+	if interrupt.pane != "fake-pane" || !reflect.DeepEqual(interrupt.keys, []string{"interrupt"}) || interrupt.cursor != 22 {
 		t.Fatalf("interrupt execution = %#v", interrupt)
 	}
 	cancel()
@@ -193,6 +195,52 @@ func TestSDKCommandExecutionFailureIsNotRetried(t *testing.T) {
 	select {
 	case action := <-source.actions:
 		t.Fatalf("failed command retried: %#v", action)
+	default:
+	}
+}
+
+func TestDeliveryAdapterAttachesThroughRelayAndDetachesOnRelease(t *testing.T) {
+	state := newState(0, true)
+	server := newServer(t, serverOptions{})
+	s, conn := startedSink(t, server, state, Options{})
+	source := newSource(s, state)
+	a := adapter.New(source, s, "test-installation")
+	a.SessionGracePeriod, a.DeliveryAdapter = 0, true
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(ctx) }()
+	source.apply(t, localAgent())
+	var got []string
+	for range 3 {
+		event := receive(t, server.posts)
+		got = append(got, event.Type)
+	}
+	if want := []string{outpost.SessionStarted, outpost.SessionUpdated, outpost.SessionAttached}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("publications = %v, want %v", got, want)
+	}
+	// A command stamped for another device never reaches the terminal.
+	foreign := command(5, outpost.CommandMessage, "native")
+	foreign.Event.DeliveryDeviceID = "another-device"
+	sendFrame(t, conn, foreign)
+	sendFrame(t, conn, command(6, outpost.CommandMessage, "native"))
+	if action := receive(t, source.actions); action.text != "hello" || action.cursor != 6 {
+		t.Fatalf("delivery = %#v", action)
+	}
+	cancel()
+	if err := receive(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v", err)
+	}
+	if err := shutdown(t, s); err != nil {
+		t.Fatal(err)
+	}
+	if event := receive(t, server.posts); event.Type != outpost.SessionDetached || event.SessionID != "native" {
+		t.Fatalf("release publication = %#v", event)
+	}
+	select {
+	case event := <-server.posts:
+		if event.Type == outpost.SessionEnded {
+			t.Fatalf("release ended the session: %#v", event)
+		}
 	default:
 	}
 }

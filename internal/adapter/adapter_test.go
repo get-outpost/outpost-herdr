@@ -29,6 +29,8 @@ type fakeSource struct {
 	getErr    error
 	promptErr error
 	keysErr   error
+	screen    string
+	readErr   error
 	gets      []string
 	snapshots chan fakeSnapshot
 	actions   chan fakeAction
@@ -85,12 +87,18 @@ func (s *fakeSource) Prompt(_ context.Context, pane, text string) error {
 	return err
 }
 
-func (s *fakeSource) SendKeys(_ context.Context, pane string, keys ...string) error {
+func (s *fakeSource) Interrupt(_ context.Context, pane string) error {
 	s.mu.Lock()
 	err := s.keysErr
 	s.mu.Unlock()
-	s.actions <- fakeAction{pane: pane, keys: append([]string(nil), keys...)}
+	s.actions <- fakeAction{pane: pane, keys: []string{"interrupt"}}
 	return err
+}
+
+func (s *fakeSource) Read(context.Context, string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.screen, s.readErr
 }
 
 func (s *fakeSource) setAgents(agents ...herdr.Agent) {
@@ -298,7 +306,7 @@ func TestSessionIDFallbacks(t *testing.T) {
 		})
 	}
 	pathID, _ := SessionID("installation-a", path)
-	path.PaneID, path.TerminalID, path.Revision = "moved-pane", "new-terminal", 99
+	path.PaneID, path.TerminalID = "moved-pane", "new-terminal"
 	if got, _ := SessionID("installation-a", path); got != pathID {
 		t.Fatalf("path identity changed when pane moved: %q != %q", got, pathID)
 	}
@@ -366,10 +374,10 @@ func TestCommandsIgnoreForeignUnsupportedApprovalAndEncrypted(t *testing.T) {
 		t.Fatalf("ignored commands caused live reads: %d", got)
 	}
 	// Status/revision changes are not agent replacements.
-	agent.Revision, agent.AgentStatus = 100, "working"
+	agent.AgentStatus = "working"
 	source.setAgents(agent)
 	send(t, sink, Command{ID: "interrupt", Type: "command.interrupt", SessionID: "native"})
-	if got := receiveAction(t, source); got.pane != "pane" || !reflect.DeepEqual(got.keys, []string{"esc"}) {
+	if got := receiveAction(t, source); got.pane != "pane" || !reflect.DeepEqual(got.keys, []string{"interrupt"}) {
 		t.Fatalf("interrupt execution = %#v", got)
 	}
 	if got := source.getCount(); got != 2 {

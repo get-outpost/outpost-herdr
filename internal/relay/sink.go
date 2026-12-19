@@ -42,10 +42,16 @@ type State interface {
 
 // Options configures bounded publication buffering and command freshness. Zero
 // values select a 256-event queue, a two-minute age limit, and a stderr logger.
+// Delivery-device filtering is mandatory: unstamped and foreign-device commands
+// are never executed.
 type Options struct {
 	QueueSize     int
 	CommandMaxAge time.Duration
 	Logger        *slog.Logger
+	// DeviceID is this daemon's authenticated device. When empty, Start fetches
+	// it with the SDK's Me(). Only commands stamped with this device as the
+	// delivery adapter are executed.
+	DeviceID string
 }
 
 // Sink publishes in order on a single worker, independently of Start's context.
@@ -115,7 +121,14 @@ func New(c *client.Client, state State, options Options) (*Sink, error) {
 	}, nil
 }
 
-// Start initializes a missing cursor at the current server head, persists it,
+// DeviceID returns the authenticated device ID once Start has resolved it.
+func (s *Sink) DeviceID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.options.DeviceID
+}
+
+// Start resolves the device identity (Me), initializes a missing cursor at the current server head, persists it,
 // and opens the stream before returning. It does not wait for a ready frame.
 // Initial HTTP/stream transport and 5xx failures retry with 200ms–5s backoff;
 // permanent HTTP rejections do not retry. A Sink can only be started once.
@@ -129,6 +142,24 @@ func (s *Sink) Start(ctx context.Context) error {
 	readerCtx, cancel := context.WithCancel(ctx)
 	s.cancelReader = cancel
 	s.mu.Unlock()
+
+	if s.options.DeviceID == "" {
+		var principal outpost.Principal
+		err := retry(readerCtx, func() error {
+			var err error
+			principal, err = s.client.Me(readerCtx)
+			return err
+		})
+		if err != nil {
+			return s.startFailed(operationError("identify device", err))
+		}
+		if principal.DeviceID == "" {
+			return s.startFailed(errors.New("Outpost identity has no device ID"))
+		}
+		s.mu.Lock()
+		s.options.DeviceID = principal.DeviceID
+		s.mu.Unlock()
+	}
 
 	after, exists := s.state.Cursor()
 	if !exists {
@@ -347,6 +378,12 @@ func (s *Sink) readLoop(ctx context.Context, stream *client.Stream) {
 			return
 		}
 		if event.Type != outpost.CommandMessage && event.Type != outpost.CommandInterrupt || event.Enc != "" {
+			continue
+		}
+		// Only the session's delivery adapter executes message and interrupt.
+		// The cursor is already persisted, so a foreign command is not replayed.
+		if event.DeliveryDeviceID == "" || event.DeliveryDeviceID != s.options.DeviceID {
+			s.options.Logger.Debug("ignoring command for another delivery device", "type", event.Type, "stamped", event.DeliveryDeviceID != "")
 			continue
 		}
 		if !s.dispatch(ctx, event) {

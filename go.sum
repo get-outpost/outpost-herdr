@@ -2,3 +2,5 @@ github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNU
 github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/get-outpost/outpost-go v0.1.0 h1:MFdQu5QnEKZt5FB5RRHDt3aLA24zlg0DLrsE1PcRANQ=
 github.com/get-outpost/outpost-go v0.1.0/go.mod h1:scQwj9m9SSWS8S8rPHY9o86QgY+50jT47jRSTBJOtqM=
+github.com/get-outpost/outpost-go v0.2.0 h1:fwosvT7zdsJVHsdWxiup2WNTC8V3Tf9/kXCbIBLFaME=
+github.com/get-outpost/outpost-go v0.2.0/go.mod h1:scQwj9m9SSWS8S8rPHY9o86QgY+50jT47jRSTBJOtqM=

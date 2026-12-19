@@ -31,17 +31,20 @@ func (snapshotSource) GetAgent(context.Context, string) (herdr.Agent, error) {
 func (snapshotSource) Prompt(context.Context, string, string) error {
 	return errors.New("unexpected control during observation")
 }
-func (snapshotSource) SendKeys(context.Context, string, ...string) error {
+func (snapshotSource) Interrupt(context.Context, string) error {
 	return errors.New("unexpected control during observation")
+}
+func (snapshotSource) Read(context.Context, string) (string, error) {
+	return "", errors.New("unexpected control during observation")
 }
 
 func TestPaneScopeDoesNotPublishOrRetainOtherAgents(t *testing.T) {
-	selected := herdr.Agent{PaneID: "owned", Agent: outpost.ProviderOMP, AgentStatus: outpost.StatusIdle, Cwd: "/scratch", Title: "Disposable test", AgentSession: &herdr.SessionRef{Kind: "id", Value: "owned-session"}}
-	foreign := herdr.Agent{PaneID: "existing", Agent: outpost.ProviderClaude, AgentStatus: outpost.StatusWorking, AgentSession: &herdr.SessionRef{Kind: "id", Value: "existing-session"}}
+	selected := herdr.Agent{PaneID: "owned", TerminalID: "owned", Agent: outpost.ProviderOMP, AgentStatus: outpost.StatusIdle, Cwd: "/scratch", Title: "Disposable test", AgentSession: &herdr.SessionRef{Kind: "id", Value: "owned-session"}}
+	foreign := herdr.Agent{PaneID: "existing", TerminalID: "existing", Agent: outpost.ProviderClaude, AgentStatus: outpost.StatusWorking, AgentSession: &herdr.SessionRef{Kind: "id", Value: "existing-session"}}
 	source := scopedSource{Source: snapshotSource{snapshots: []herdr.Snapshot{
 		{Agents: []herdr.Agent{foreign, selected}},
 		{Agents: []herdr.Agent{foreign}},
-	}}, namespace: "isolated", pane: "owned"}
+	}}, namespace: "isolated", terminal: "owned"}
 	sink := adapter.NewMemorySink(0)
 	if err := adapter.New(source, sink, "isolated").Run(context.Background()); err != nil {
 		t.Fatal(err)

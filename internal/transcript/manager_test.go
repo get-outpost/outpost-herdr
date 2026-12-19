@@ -550,7 +550,8 @@ func (s *tailAdmissionSource) Prompt(context.Context, string, string) error {
 	}
 	return nil
 }
-func (s *tailAdmissionSource) SendKeys(context.Context, string, ...string) error { return nil }
+func (s *tailAdmissionSource) Interrupt(context.Context, string) error      { return nil }
+func (s *tailAdmissionSource) Read(context.Context, string) (string, error) { return "", nil }
 
 func TestAdapterPromptAdmissionControlsManagerFallback(t *testing.T) {
 	for _, rejected := range []bool{false, true} {

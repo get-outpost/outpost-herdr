@@ -1,4 +1,4 @@
-// outpost-herdr relays local Herdr agents to Outpost or a JSON-lines dry run.
+// outpost-herdr relays herdr-core (hc) agent terminals to Outpost or a JSON-lines dry run.
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/get-outpost/outpost-herdr/internal/adapter"
+	"github.com/get-outpost/outpost-herdr/internal/hc"
 	"github.com/get-outpost/outpost-herdr/internal/herdr"
 )
 
@@ -38,12 +39,15 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("outpost-herdr", flag.ContinueOnError)
 	var options daemonOptions
-	flags.StringVar(&options.socket, "socket", "", "Herdr Unix socket (default: native Herdr environment/config)")
-	flags.StringVar(&options.namespace, "namespace", "", "stable machine/session identity (default: hostname:socket)")
-	flags.StringVar(&options.pane, "pane", "", "observe only this pane; use a distinct namespace for each scope")
+	flags.StringVar(&options.socket, "socket", "", "explicit hc Unix socket (default: speak to `hc connect`)")
+	flags.StringVar(&options.hcPath, "hc", "hc", "hc binary used for `hc connect`")
+	flags.StringVar(&options.session, "session", os.Getenv("HC_SESSION"), "hc session for `hc connect` (default: hc's default session)")
+	flags.StringVar(&options.namespace, "namespace", "", "stable machine/session identity (default: hostname:hc:session)")
+	flags.StringVar(&options.terminal, "terminal", "", "observe only this terminal address, such as t7 or box/t2; use a distinct namespace for each scope")
+	flags.StringVar(&options.terminal, "pane", "", "deprecated alias for --terminal")
 	flags.DurationVar(&options.sessionGrace, "session-grace", adapter.DefaultSessionGracePeriod, "wait for a session reference or known status before fallback publication (0 disables)")
 	commands := flags.Bool("commands", false, "dry-run only: execute command JSON lines from stdin")
-	snapshot := flags.Bool("snapshot", false, "dry-run only: print one Herdr snapshot and exit")
+	snapshot := flags.Bool("snapshot", false, "dry-run only: print one agent snapshot and exit")
 	if daemon {
 		flags.IntVar(&options.queueSize, "queue-size", 256, "maximum queued publications; overflow stops the daemon")
 		flags.DurationVar(&options.commandMaxAge, "command-max-age", 2*time.Minute, "drop older commands on resume")
@@ -70,35 +74,53 @@ func run() error {
 	if daemon && (options.queueSize <= 0 || options.commandMaxAge <= 0 || options.flushTimeout <= 0) {
 		return errors.New("--queue-size, --command-max-age and --flush-timeout must be positive")
 	}
-	if options.socket == "" {
-		var err error
-		options.socket, err = herdr.SocketPath()
-		if err != nil {
-			return err
-		}
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	client := herdr.NewClient(options.socket)
+	var dialer hc.Dialer = hc.CommandDialer{Path: options.hcPath, Session: options.session}
+	if options.socket != "" {
+		dialer = hc.SocketDialer{Path: options.socket}
+	}
+	source := hc.NewSource(dialer, hc.Options{})
+	defer source.Close()
 	if *snapshot {
-		state, err := client.Snapshot(ctx)
+		agents, err := firstSnapshot(ctx, source)
 		if err != nil {
 			return err
 		}
-		return json.NewEncoder(os.Stdout).Encode(scopeSnapshot(state, options.pane))
+		return json.NewEncoder(os.Stdout).Encode(scopeSnapshot(agents, options.terminal))
 	}
 	if options.namespace == "" {
 		host, err := os.Hostname()
 		if err != nil {
 			return err
 		}
-		options.namespace = host + ":" + options.socket
+		scope := options.session
+		if options.socket != "" {
+			scope = options.socket
+		}
+		if scope == "" {
+			scope = "default"
+		}
+		options.namespace = host + ":hc:" + scope
 	}
 	if daemon {
-		return runDaemon(ctx, client, options)
+		return runDaemon(ctx, source, options)
 	}
-	source := scopedSource{Source: client, namespace: options.namespace, pane: options.pane}
-	return runDryRun(ctx, source, options, *commands)
+	return runDryRun(ctx, scopedSource{Source: source, namespace: options.namespace, terminal: options.terminal}, options, *commands)
+}
+
+var errSnapshotTaken = errors.New("snapshot taken")
+
+func firstSnapshot(ctx context.Context, source herdr.Source) (herdr.Snapshot, error) {
+	var taken herdr.Snapshot
+	err := source.Watch(ctx, func(snapshot herdr.Snapshot) error {
+		taken = snapshot
+		return errSnapshotTaken
+	})
+	if errors.Is(err, errSnapshotTaken) {
+		return taken, nil
+	}
+	return herdr.Snapshot{}, err
 }
 
 func runDryRun(ctx context.Context, source herdr.Source, options daemonOptions, commands bool) error {

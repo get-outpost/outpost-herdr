@@ -1,42 +1,84 @@
 # Outpost Herdr
 
-> **Outdated (2026-11-08).** This targets legacy `herdr` 0.9.5, which is dropped.
-> Herdr now runs on herdr-core (`hc`, [herdrdev/herdr-core](https://github.com/herdrdev/herdr-core)),
-> which has a different API and exposes no agent session IDs or transcript paths.
-> This adapter needs a rewrite. Outpost's adapter contract is in
-> `outpost-server/okf/architecture/harness-adapters.md`.
+A Go daemon that mirrors the coding agents running in
+[herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) terminals as Outpost
+sessions. It covers local terminals and SSH-connected machines. It routes phone
+messages and interrupts back to the terminals. It uses the public
+[`outpost-go v0.2.0`](https://github.com/get-outpost/outpost-go) SDK, with no
+server internal imports and no local module replacements.
 
-A Go daemon translating local Herdr agents into Outpost sessions and routing
-phone messages and interrupts back to their terminal harnesses. Uses the public
-[`outpost-go v0.1.0`](https://github.com/get-outpost/outpost-go) SDK; no server
-internal imports or local module replacements.
+The adapter contract is in `outpost-server/okf/architecture/harness-adapters.md`
+and `okf/plugins/herdr-adapter.md` (Tasker #148). This repository replaces the
+old adapter for legacy `herdr` 0.9.5, which is dropped.
 
-## What works
+## What it does
 
-- Bounded Herdr Unix-socket requests, topology-aware event subscriptions,
-  reconnect and authoritative post-subscription re-sync.
-- Native session IDs shared with harness hooks, stable namespaced fallback IDs,
-  startup grace, and fallback tombstones on late native-ID promotion.
-- `session.started`, semantic status updates, and `session.ended` on exit.
-  Herdr `done` maps to `idle`; unknown state never fabricates idle.
-- `message.created` user/assistant conversation text from native transcripts,
-  with bounded backfill, stable IDs and durable tail checkpoints.
-- SDK HTTP publication through a bounded FIFO queue, transient-failure retries,
-  a resumable command stream, and deadline-bounded shutdown flushing.
-- Durable command cursor and published-live session set, including exits missed
-  while the daemon was stopped.
-- `command.message` through Herdr's native prompt handling;
-  `command.interrupt` through one Escape. Each command revalidates live identity.
-- Shared `outpost login` credentials and a separate JSON-lines dry-run mode.
+- **Transport.** It speaks `hc`'s OpenRPC 1.3.2 JSON-RPC protocol (generation 1)
+  through `hc connect` over stdio, or through an explicit Unix socket.
+  `events.subscribe` returns an atomic snapshot (`seq`, `terminals[]`, including
+  `machine/t7` addresses), then ordered `event` notifications. Events with a
+  `seq` at or below the snapshot are ignored. A `heartbeat` is expected every
+  15 s; 45 s of silence, a broken stream, a notification backlog or a `missed`
+  notice resubscribes and emits a fresh authoritative snapshot.
+- **Agent filter.** Only live terminals that report OSC 7501 status are agents.
+  Plain shells, one-off jobs and exited programs are ignored.
+- **Status.** `status.app` maps to a provider (`claude-code` becomes `claude`;
+  `pi`, `codex`, `omp`, `opencode`, `antigravity` and unknown apps pass through).
+  `status.state` maps `idle`/`done` to `idle`, `working` to `working`, and
+  `blocked`/`error` to `blocked`. An unknown state is never turned into `idle`.
+- **Lifecycle.** `session.started`, `session.updated` and `session.ended`. A
+  daemon restart re-syncs live sessions with `session.updated`, never a second
+  `session.started`, and ends sessions that exited while it was down.
+- **Delivery adapter (#149).** After a session starts, the daemon publishes
+  `session.attached` (once per run). On a clean shutdown it publishes
+  `session.detached` for each attached session and leaves the sessions alive.
+  `session.ended` is published only when the terminal finishes.
+- **Commands.** Only `command.message` and `command.interrupt` whose envelope
+  `delivery_device_id` equals this device's ID are executed. The ID comes from
+  the SDK's `Me()`. Unstamped and foreign-device commands, `command.approve` and
+  encrypted commands are ignored. `command.message` calls `terminal.send`;
+  `command.interrupt` calls `terminal.interrupt`. Approvals stay with thin native
+  hooks such as `outpost hook`: `hc` reports `status.kind` but has no structured
+  approval payload.
+- **Conversation content.** `message.created` from native transcripts (below), or
+  a status/screen fallback when none can be read.
 
-Approval commands remain with the native Claude hook. Raw terminal streaming,
-structured tool telemetry, Windows named pipes and service installation are not
-included.
+## Conversation identity and transcripts
+
+`hc` exposes no agent session ID, so the adapter resolves one from each
+terminal's `foreground` (pid, argv, cwd):
+
+| Harness | Native ID source | Transcript |
+| --- | --- | --- |
+| Claude Code (`claude-code`) | `~/.claude/sessions/<foreground.pid>.json` (`sessionId`), then a descendant process of a shell wrapper, then `--resume <uuid>` in `foreground.argv` | `~/.claude/projects/*/<id>.jsonl`, assistant messages only (the hook owns user messages) |
+| Pi (`pi`) | The newest OSC 7577 resume record of the terminal in `~/.local/state/herdr-core/<session>/terminals.json` (`resume.words.<pid>.record.argv`, `--session <uuid>`) | `~/.pi/agent/sessions/*/*_<uuid>.jsonl` |
+| Claude on an SSH machine | `.claude/sessions/<pid>.json` read with `hc`'s `file.read` RPC (`on` = machine), then `--resume` | Not tailed (see below) |
+| Everything else | None | None |
+
+A resolved native ID is the Outpost `session_id`, so the adapter and the native
+hook publish into one session. A harness that has a resolver but has not found
+an ID yet waits out `--session-grace` (default 10 s) before it starts under a
+fallback identity.
+
+Without a native ID, the session ID is `hc:<core_id>:<address>`, for example
+`hc:2447f682...:macbook-air/t2`. If a native ID appears later, the fallback gets
+`session.deleted` (a tombstone) before the native session starts.
+
+**Fallback messages.** When a session has no locally readable transcript, a turn
+that completes (`working` to `idle`, or a higher `turn`) or an agent that becomes
+`blocked` posts one assistant `message.created`. Its text is the OSC 7501
+`status.msg`; if that is empty or unchanged from the last post, it is the tail
+of a `terminal.read` screen snapshot. The message ID is stable per session, turn
+and kind. Only transitions seen in this run post, so a restart reposts nothing.
+Sessions with a local transcript do not use this path.
+
+Remote SSH terminals resolve Claude IDs with `file.read`, but their JSONL files
+are **not tailed** yet. They use the fallback messages above.
 
 ## Run the daemon
 
-Requires Go 1.27, a running Herdr session, an Outpost server, and a **plugin**
-device login. Herdr protocol discovery was performed on 0.9.5/private protocol 22.
+Requires Go 1.27, `hc` 0.1.23 or newer on `PATH` (or `--hc`), an Outpost server,
+and a **plugin** device login.
 
 ```sh
 go build -o /tmp/outpost-herdr ./cmd/outpost-herdr
@@ -53,33 +95,35 @@ are supplied through the environment, the login file is not accessed. The daemon
 never writes that file or logs the token. Use HTTPS outside localhost.
 
 Recommended deployment: **one plugin device per machine**, shared by the Claude
-hook and Herdr daemon through the same login config. Do not create separate
-per-adapter logins. Never commit tokens or put them in service manifests.
+hook and this daemon through the same login config. Never commit tokens or put
+them in service manifests.
 
-The Herdr socket follows `HERDR_SOCKET_PATH`, then `HERDR_SESSION` under
-`$XDG_CONFIG_HOME/herdr` (fallback `~/.config/herdr`). An explicit `--socket`
-overrides discovery. Unset an inherited `HERDR_SOCKET_PATH` before selecting a
-different named session with `HERDR_SESSION`.
+By default the daemon runs `hc connect` (with `--session` when set, otherwise the
+`HC_SESSION` default), so SSH-linked machines and the default session resolve the
+same way as in the `hc` CLI. `--socket` connects to an explicit hc Unix socket.
 
-Keep `--namespace` stable and unique per machine, Herdr session and observation
-scope. It defaults to `hostname:socket-path`. Run **only one daemon per
-namespace**. Use a new namespace when changing accounts or relay deployments;
-a cursor is meaningful only within its original account log.
+Keep `--namespace` stable and unique per machine, hc session and observation
+scope. It defaults to `hostname:hc:<session>`. Run **only one daemon per
+namespace**. Use a new namespace when changing accounts or relay deployments; a
+cursor is meaningful only within its original account log.
 
 | Flag | Default | Behavior |
 | --- | --- | --- |
-| `--socket` | Native Herdr discovery | Explicit Unix socket |
-| `--namespace` | Hostname and socket | Fallback identity and durable state scope |
-| `--pane` | All agents | Observe only this pane; use a distinct namespace |
-| `--session-grace` | `10s` | Delay unpublished agents without a native session reference; `0` disables |
-| `--queue-size` | `256` | Maximum queued publications; overflow stops the daemon rather than blocking the watcher |
+| `--hc` | `hc` | `hc` binary used for `hc connect` |
+| `--session` | `$HC_SESSION` | hc session passed to `hc connect` |
+| `--socket` | none | Explicit hc Unix socket instead of `hc connect` |
+| `--namespace` | `hostname:hc:session` | Fallback identity and durable state scope |
+| `--terminal` (`--pane`) | All agents | Observe only this address (`t7`, `box/t2`); use a distinct namespace |
+| `--session-grace` | `10s` | Delay unpublished agents without a native ID; `0` disables |
+| `--queue-size` | `256` | Maximum queued publications; overflow stops the daemon |
 | `--command-max-age` | `2m` | Drop older message/interrupt commands based on envelope `ts` |
 | `--flush-timeout` | `5s` | Maximum publication drain on SIGINT/SIGTERM |
 
 Queue size, maximum command age and flush timeout must be positive; grace cannot
-be negative. SDK requests have their own bounded request budget. SIGINT/SIGTERM
-stop observation and command intake, then drain queued publications under a fresh
-flush deadline. A deadline/fatal error is reported as a nonzero exit.
+be negative. SIGINT/SIGTERM stop observation and command intake, detach delivery,
+then drain queued publications under a fresh flush deadline. A deadline or fatal
+error is a nonzero exit. A crash cannot detach; the server expires the delivery
+attachment after the device has been inactive for 5 minutes.
 
 ## Publication and command safety
 
@@ -93,29 +137,24 @@ unbounded memory queue or promise of delivery after a crash.
 The command stream starts at `ListSessions().as_of_seq` on the first run, so
 historical commands are never executed. The head is persisted before connecting.
 Restarts resume from the durable cursor. Initial stream connection failures are
-retried with backoff; established-stream reconnect/deduplication comes from the
-SDK. HTTP 401/403 on stream handshakes are terminal.
+retried with backoff; established-stream reconnect and deduplication come from
+the SDK. HTTP 401/403 on stream handshakes are terminal.
 
 Only event-frame sequences advance the durable cursor. `ready.head_seq` and ack
-sequences do not. Unsupported, encrypted, foreign-session and over-age commands
-are ignored; stale-command drops are logged without their payloads.
+sequences do not. Commands for another or no delivery device, unsupported,
+encrypted, non-local-session and over-age commands are ignored. Ignored commands
+still advance the cursor, so they are never replayed.
 
 **Command delivery is at-most-once across daemon restarts, not exactly-once.**
 The cursor is durably saved **before** a command is handed to the adapter. A crash
 between those steps can lose that command, but will not replay a potentially
 already executed prompt or interrupt. There are no automatic command retries.
-Input queue admission does not prove execution or cancellation.
 
-Owned means **currently mapped to a live local agent**, not matching server
-`owner_device_id`. A hook-first Claude session must still accept the daemon's
-message/interrupt commands. Before input the adapter performs another
-`agent.get` identity check. The public Herdr API has no atomic expected-session
-guard, so a small read/input-queue race remains.
-
-Escape interrupts Claude, Codex, Pi and OMP under their default bindings. Other
-kinds use the same best-effort baseline; Escape may dismiss/decline a dialog or
-do nothing. User-remapped bindings are not detected. Native approval commands
-are deliberately not interpreted here.
+Before each command the adapter re-reads the terminal (`terminal.get`) and checks
+that it still carries the same session. `terminal.send` waits for unsent local
+drafts and refuses `blocked` terminals; `terminal.interrupt` sends `Esc` to
+status-reporting agents. A refusal from `hc` is logged and the daemon continues.
+A transport error during a command is fatal and is not retried.
 
 ## Durable lifecycle recovery
 
@@ -127,42 +166,29 @@ silently reset to zero. State contains IDs/cursors, offsets, file fingerprints
 and deduplication hashes in plaintext, but no token, message text or native path.
 
 Starts and updates accepted by the server add a live ID; accepted ends and
-tombstones remove it. After the first authoritative Herdr snapshot on startup,
-previously live IDs absent locally receive `session.ended`. Existing live agents
-are re-synced with `session.updated {status,title,cwd}`; an unknown status is
-omitted rather than fabricated. This does **not** add another Session Started
-card. New sessions and native-ID promotions still use `session.started`.
-Previously published fallbacks are updated without another grace period.
+tombstones remove it. After the first authoritative snapshot on startup,
+previously live IDs absent from it receive `session.ended`. Live agents are
+re-synced with `session.updated {status,title,cwd}`; an unknown status is omitted
+rather than fabricated. Those sessions then attach again.
 
-Agents without a nonempty native `id` or `path` reference wait until grace
-expires or their first known status (`working`, `idle`, `blocked`, `done`),
-whichever comes first. A known initial status releases immediately. A timer
-expires grace even without another event; refreshes and pane moves retain the
-deadline. Agents disappearing before publication emit nothing.
-
-A late native ID for the same local agent causes `session.deleted` for the
-published fallback **before** the native start, hiding the duplicate in default
-client listings. Ordinary exits and unrelated replacements still end normally.
-Native IDs pass through unchanged, so Claude's hook and daemon share one session.
-Fallback hashing and promotion matching are specified in
-[the protocol investigation](docs/herdr-protocol.md).
-
-Canonical provider names are Herdr kinds (`claude`, `codex`, `pi`, `omp`,
-`opencode`); unknown kinds pass through unchanged. Protocol vocabulary/status
-constants come from the SDK. There is no server alias/merge API.
+A session disappears from the snapshot when its terminal finishes, is removed, or
+its machine drops out of the core's view. The adapter cannot tell these apart and
+publishes `session.ended` for all of them. An SSH machine that is down at startup
+therefore ends its previously live sessions.
 
 ## Native conversation content
 
-`run` observes native transcripts independently of the Herdr watcher and emits
+`run` observes native transcripts independently of the hc watcher and emits
 `message.created {role,text,message_id}`. Only user turns and final assistant
 text are relayed. Thinking, system entries, tool calls/results, and assistant
 tool-call preambles are excluded.
 
 | Provider | Native source and supported text |
 | --- | --- |
-| `omp`, `pi` | The JSONL file from an `agent_session` path reference; native message envelopes |
+| `pi` | The `~/.pi/agent/sessions/*/*_<uuid>.jsonl` file named by its OSC 7577 resume record; native message envelopes |
+| `omp` | Native message envelopes when a transcript path is declared; `hc` does not resolve OMP paths yet |
 | `claude` | Exact session ID under `~/.claude/projects/*/<id>.jsonl`; assistant text only |
-| `codex` | Matching rollout under `$CODEX_HOME/sessions` or `~/.codex/sessions`; canonical `response_item` user messages and explicitly final assistant messages |
+| `codex` | The parser exists, but `hc` does not resolve Codex session IDs yet, so Codex terminals use the status/screen fallback. Matching rollout under `$CODEX_HOME/sessions` or `~/.codex/sessions`; canonical `response_item` user messages and explicitly final assistant messages |
 | Others | No native parser; admitted daemon messages can use the fallback below |
 
 Codex assistant records require `phase: "final_answer"` or `channel: "final"`.
@@ -196,13 +222,13 @@ may require increasing `--queue-size` for many simultaneous sessions.
 For **Claude, the daemon publishes assistant messages only**, including when no
 transcript can be found: there is no user fallback. Claude Code's
 `UserPromptSubmit` hook publishes user text even when the prompt was injected
-through `agent.prompt`. Publishing it here too would duplicate that turn. If the
+through `terminal.send`. Publishing it here too would duplicate that turn. If the
 hook is absent, the app's optimistic Sent bubble still covers phone-sent text;
 terminal user turns are not supplied by this daemon for Claude.
 
 For other providers, an admitted `command.message` produces a user
 `message.created` with a stable command-based ID only when the agent declares
-**no supported native transcript source**. An OMP/Pi path reference or a Codex
+**no supported native transcript source**. A Pi path reference or a Codex
 session ID reserves native ownership even before its file exists or the tailer
 attaches. A temporarily missing/unreadable file must not trigger a fallback that
 duplicates the later native turn. Rejected prompts produce no fallback; there is
@@ -213,45 +239,40 @@ identity; matching text alone never discards a real repeated turn.
 ## JSON-lines dry run
 
 ```sh
-# Read-only typed Herdr snapshot, then exit.
+# Read-only typed agent snapshot, then exit.
 /tmp/outpost-herdr dry-run --snapshot
 
 # Read-only Outpost event JSON lines; no server, credentials or state file.
 /tmp/outpost-herdr dry-run --namespace my-machine:preview
 ```
 
-Bare legacy invocations without a subcommand retain this dry-run behavior.
-This mode remains metadata/status-only and does not open native transcripts or
-persist conversation offsets.
-Stdin is ignored unless `--commands` is explicitly passed. With that opt-in,
-stdin command JSON lines can intentionally control a locally mapped session:
+Bare invocations without a subcommand retain this dry-run behavior. This mode is
+metadata/status-only: it does not attach, open native transcripts or persist
+offsets. Stdin is ignored unless `--commands` is passed. With that opt-in, stdin
+command JSON lines can intentionally control a locally mapped session:
 
 ```json
 {"id":"local-1","type":"command.message","session_id":"<actual-session-id>","payload":{"text":"Please run the tests"}}
 {"id":"local-2","type":"command.interrupt","session_id":"<actual-session-id>","payload":{}}
 ```
 
-Use IDs emitted by the current bridge, not an old command log. EOF leaves
-monitoring running. Bad command JSON, invalid actionable commands, execution and
-output failures stop it. Approval, encrypted and foreign commands are ignored.
-No stdin command input is used by `run`; it consumes the authenticated SDK
-stream instead.
+Use IDs emitted by the current adapter. Bad command JSON, invalid actionable
+commands, execution and output failures stop it. `run` ignores stdin and
+consumes the authenticated SDK stream instead.
 
 ## Service examples
 
-Use an external supervised daemon per Herdr session. Herdr startup hooks are
-one-shot initialization, not daemon supervision; plugin panes consume a terminal.
+Use an external supervised daemon per hc session.
 
 - [launchd LaunchAgent](docs/services/org.get-outpost.herdr.plist): edit the
-  absolute executable/log paths and unique namespace for the intended machine.
-  Create a user-writable log directory first; `/usr/local` paths are examples,
-  not a requirement. The example allows ten seconds for the default five-second
+  absolute executable/log paths and unique namespace. launchd has a minimal
+  `PATH`, so add `--hc /absolute/path/to/hc`. Create a user-writable log
+  directory first. The example allows ten seconds for the default five-second
   flush and throttles failure restarts.
 - [systemd user unit](docs/services/outpost-herdr.service): expects the binary in
   `~/.local/bin`, uses `%H:default` as namespace, and sends logs to the journal.
 
-Both examples read the shared login file; neither embeds credentials. Validate
-and adapt them before registering them with your user service manager. **No
+Both examples read the shared login file; neither embeds credentials. **No
 service is installed by this repository or by running the daemon.** If increasing
 `--flush-timeout`, also increase the service manager's stop timeout.
 
@@ -259,78 +280,25 @@ service is installed by this repository or by running the daemon.** If increasin
 
 | Package | Responsibility |
 | --- | --- |
-| `internal/herdr` | Socket transport, typed models, authoritative subscription recovery |
-| `internal/adapter` | Identity, grace/promotion, lifecycle reconciliation, live command revalidation, unchanged `Sink` and `MemorySink` |
-| `internal/relay` | SDK publication queue, command stream, durable dispatch safety, shutdown |
+| `internal/hc` | `hc` JSON-RPC client, subscription recovery, OSC 7501 filtering and mapping, native ID and transcript resolution |
+| `internal/herdr` | Domain model (`Agent`, `Snapshot`) and the `Source` interface |
+| `internal/adapter` | Identity, grace/promotion, lifecycle, attach/detach, fallback messages, command execution |
+| `internal/relay` | SDK publication queue, command stream, device-ID filtering, durable dispatch safety, shutdown |
 | `internal/state` | Atomic namespace cursor, live sessions and transcript checkpoints |
 | `internal/config` | Environment-first shared login loading |
-| `internal/transcript` | Native text parsing/discovery, bounded asynchronous tailing, backfill and admitted-message fallback |
+| `internal/transcript` | Native text parsing, bounded asynchronous tailing, backfill and admitted-message fallback |
 | `cmd/outpost-herdr` | Daemon, scoped observation and JSON-lines dry run |
 
 ```sh
-go test -race ./...
 go vet ./...
-plutil -lint docs/services/org.get-outpost.herdr.plist
+go test -race ./...
+go build ./cmd/outpost-herdr
 ```
 
-Phase-two unit verification passed the race suite, vet, a CLI build and plist
-validation. An isolated executable smoke run verified HTTP 503 retry, first-run
-head initialization, fresh command execution, stale-command logging/drop,
-event-only cursor persistence, clean signal flushing, restart without command
-replay, and ended reconciliation for an agent that exited while offline.
-
-Phase-three verification passed the full race suite, vet and a CLI build. An
-isolated executable run checked last-20 backfill, partial-line completion,
-tool-preamble filtering, stable IDs, copied-file replacement, same-path
-truncation, and a clean restart with unchanged conversation/start counts.
-An additional executable race smoke admitted a prompt while its declared native
-file was still absent, observed no premature fallback, then created the file and
-received exactly one native user message and one final assistant message.
-
-### Phase-three live E2E evidence
-
-The clean run used `1bf6c6a`, a fresh disposable OMP agent on GPT-6 Luna, the
-local server and the SwiftUI client. The daemon was pane-scoped with isolated
-state; credentials stayed in the environment and the saved login was untouched.
-
-| Scenario | Observed evidence |
-| --- | --- |
-| Lazy transcript creation | The native path was declared while its file was absent. One command (`422`) produced working (`423`), one native user message (`424`), one native assistant message (`425`), then idle (`426`); no command-based fallback |
-| Conversation in app | The SwiftUI observer confirmed one Session Started card, one user bubble, one assistant `OUTPOST_PHASE3_ASSISTANT_OK` bubble, zero Sent bubbles, and Connected/Idle |
-| Restart with live agent | Clean stop, same pane/namespace/state; first new event was metadata/status `session.updated` (`427`), not another start. Totals stayed at one start, one command and two messages; checkpoint offset and both message IDs were unchanged |
-| App after restart | A direct Device Hub screenshot and accessibility hierarchy confirmed the same single start card, one user bubble and one assistant marker, zero Sent bubbles, and Connected/Idle; no remote command, rebuild or reinstall was used |
-
-The orchestrator independently confirmed that `427` was the only scratch event
-after `426` before cleanup. Closing only the owned scratch pane emitted
-`session.ended` (`428`). Both daemon stops exited cleanly; the monitor and owned
-capture session were closed, and the scratch directory/state and temporary
-binary were removed. The private credential file and saved login were untouched,
-and the daemon log contained no plugin token.
-
-### Phase-two live E2E evidence (before restart polish)
-
-Completed with a disposable OMP agent on the inexpensive GPT-6 Luna model,
-the local relay, and the SwiftUI client. The daemon observed only its own pane
-using an isolated namespace/state directory. Credentials came through the
-environment from a private file; the saved login was not modified.
-
-| Scenario | Observed evidence |
-| --- | --- |
-| Metadata | SwiftUI showed provider `omp`, the canonical scratch cwd, the expected title, and Connected/Idle |
-| Remote message | Command `328` produced working `329`, idle `330`, the expected agent reply, and exactly one marker write |
-| Working interrupt | Sleep command `331` entered working `332`; interrupt `333` produced idle `334` in the same second. The pane showed `Command aborted`, with no sleep-completion reply |
-| Blocked state | Ask command `335` produced blocked `337`; SwiftUI captured the orange list chip and Connected/Blocked detail |
-| Restart with live agent | Cursor `337` resumed into start `338` / blocked `339`; native user-turn count stayed at three and the marker was unchanged |
-| Pane exit | Answered the scratch question locally, observed idle `341`, then closed only that pane: ended `342`, status `done`, with `ended_at` set |
-| Restart after exit | Resumed cursor `342`, empty live set, unchanged end timestamp, no new scratch events or replayed commands; independently confirmed by the orchestrator |
-
-The post-interrupt idle transition was confirmed in the event stream; that
-specific UI screenshot was missed during a client relaunch. All test daemons,
-the monitor connection, owned scratch files/state and temporary binaries were
-removed. No service was installed, no existing pane received test input, and
-the runtime log contained no plugin token.
-
-Tests use fake Herdr sockets, in-memory agent sources and HTTP/WebSocket relay
-servers. Timer tests use `testing/synctest`. Live E2E must use its **own scratch
-pane/agent** and an isolated namespace/state directory; never send test input to
-existing panes. Live test credentials and personal paths must stay outside Git.
+Tests use an in-memory fake `hc` JSON-RPC core (hello, `events.subscribe`,
+`terminal.*`, `file.read`), in-memory agent sources and HTTP/WebSocket relay
+servers; they never touch a real core. Timer tests use `testing/synctest`.
+`dry-run --snapshot` and `dry-run` only read from a live core. Live E2E must use
+its **own scratch terminal/agent** and an isolated namespace/state directory;
+never send test input to existing terminals. Credentials and personal paths must
+stay outside Git.

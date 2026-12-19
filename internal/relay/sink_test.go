@@ -99,6 +99,7 @@ func (s *memoryState) history() ([]int64, []publication) {
 }
 
 type serverOptions struct {
+	me        func(http.ResponseWriter, *http.Request)
 	head      int64
 	sessions  func(http.ResponseWriter, *http.Request)
 	post      func(http.ResponseWriter, *http.Request, outpost.Event)
@@ -115,6 +116,7 @@ type fakeServer struct {
 	connections     chan connection
 	posts           chan outpost.Event
 	sessionRequests atomic.Int64
+	meRequests      atomic.Int64
 	handshakes      atomic.Int64
 	stop            chan struct{}
 }
@@ -129,6 +131,13 @@ func newServer(t *testing.T, options serverOptions) *fakeServer {
 			return
 		}
 		switch r.URL.Path {
+		case "/v1/me":
+			f.meRequests.Add(1)
+			if options.me != nil {
+				options.me(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(outpost.Principal{AccountID: "account", DeviceID: testDevice, Role: outpost.RolePlugin})
 		case "/v1/sessions":
 			f.sessionRequests.Add(1)
 			if r.URL.RawQuery != "" {
@@ -247,9 +256,11 @@ func sendWire(t *testing.T, conn connection, kind websocket.MessageType, data []
 	}
 }
 
+const testDevice = "this-device"
+
 func command(seq int64, kind, id string) outpost.Frame {
 	return outpost.Frame{Kind: outpost.FrameEvent, Event: &outpost.Envelope{
-		ID: fmt.Sprintf("command-%d", seq), Seq: seq, Type: kind, SessionID: id,
+		ID: fmt.Sprintf("command-%d", seq), Seq: seq, Type: kind, SessionID: id, DeliveryDeviceID: testDevice,
 		TS: time.Now(), Payload: json.RawMessage(`{"text":"hello","owner_device_id":"another-device"}`),
 	}}
 }
@@ -938,5 +949,58 @@ func TestNewRejectsNegativeOptionsAndUsesDefaults(t *testing.T) {
 	cancel()
 	if err := s.Publish(ctx, adapter.Event{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled Publish = %v", err)
+	}
+}
+
+func TestOnlyCommandsStampedForThisDeviceAreExecuted(t *testing.T) {
+	state := newState(0, true)
+	server := newServer(t, serverOptions{})
+	s, conn := startedSink(t, server, state, Options{})
+	if s.DeviceID() != testDevice || server.meRequests.Load() != 1 {
+		t.Fatalf("device identity = %q after %d Me() calls", s.DeviceID(), server.meRequests.Load())
+	}
+	s.SetLocalSessions([]string{"local"})
+	foreign := command(1, outpost.CommandMessage, "local")
+	foreign.Event.DeliveryDeviceID = "another-device"
+	unstamped := command(2, outpost.CommandInterrupt, "local")
+	unstamped.Event.DeliveryDeviceID = ""
+	sendFrame(t, conn, foreign)
+	sendFrame(t, conn, unstamped)
+	sendFrame(t, conn, command(3, outpost.CommandMessage, "local"))
+	if got := receive(t, s.Commands()); got.ID != "command-3" {
+		t.Fatalf("foreign or unstamped command was executed: %#v", got)
+	}
+	if err := shutdown(t, s); err != nil {
+		t.Fatal(err)
+	}
+	// Ignored commands still advance the durable cursor: they are never replayed.
+	writes, _ := state.history()
+	if want := []int64{1, 2, 3}; !reflect.DeepEqual(writes, want) {
+		t.Fatalf("cursor writes = %v, want %v", writes, want)
+	}
+}
+
+func TestConfiguredDeviceIDSkipsMeAndFailedIdentityStopsStart(t *testing.T) {
+	server := newServer(t, serverOptions{})
+	s, _ := startedSink(t, server, newState(0, true), Options{DeviceID: "configured"})
+	if s.DeviceID() != "configured" || server.meRequests.Load() != 0 {
+		t.Fatalf("configured device ID ignored: %q, %d Me() calls", s.DeviceID(), server.meRequests.Load())
+	}
+
+	rejected := newServer(t, serverOptions{me: func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "no", http.StatusForbidden) }})
+	failing := configuredSink(t, rejected, newState(0, true), Options{})
+	err := failing.Start(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "identify device") {
+		t.Fatalf("Start with a rejected identity = %v", err)
+	}
+	if rejected.handshakes.Load() != 0 {
+		t.Fatal("stream opened without a device identity")
+	}
+
+	blank := newServer(t, serverOptions{me: func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(outpost.Principal{AccountID: "account"})
+	}})
+	if err := configuredSink(t, blank, newState(0, true), Options{}).Start(context.Background()); err == nil {
+		t.Fatal("blank device ID accepted")
 	}
 }

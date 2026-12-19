@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -38,6 +39,15 @@ type Adapter struct {
 	// Set before Run; IDs should be unique and nonempty.
 	PreviouslyLive []string
 
+	// DeliveryAdapter makes this adapter the delivery adapter for every started
+	// session it can reach: it publishes session.attached once a session has
+	// started and session.detached on clean shutdown (leaving the session alive).
+	// Set before Run.
+	DeliveryAdapter bool
+
+	// Logger receives non-fatal command rejections. Defaults to slog.Default().
+	Logger *slog.Logger
+
 	// MessageDelivered observes command.message only after Prompt is admitted.
 	// The daemon uses it for native-transcript-aware conversation fallback.
 	// It must not block on disk/network I/O; set before Run.
@@ -53,13 +63,18 @@ func New(source herdr.Source, sink Sink, namespace string) *Adapter {
 
 // SessionID preserves a nonblank agent_session kind=id value byte-for-byte,
 // allowing native hook events and herdr events to address the same session.
-// Otherwise it returns "herdr:" plus a SHA-256 digest of length-prefixed fields:
-// namespace, "path", source, reference agent, path for kind=path; or namespace,
-// "terminal", agent kind, terminal ID; or namespace, "pane", agent kind, pane ID.
-// Paths are not cleaned or resolved, and Revision is not an identity component.
+// A resolved NativeID (Claude's session_id, Pi's session UUID) wins over every
+// fallback. Without one, an hc terminal gets "hc:<core_id>:<address>". Legacy
+// agents without a core ID get "herdr:" plus a SHA-256 digest of length-prefixed
+// fields: namespace, "path", source, reference agent, path for kind=path; or
+// namespace, "terminal", agent kind, terminal ID; or namespace, "pane", agent
+// kind, pane ID. Paths are not cleaned or resolved.
 func SessionID(namespace string, agent herdr.Agent) (string, error) {
 	if strings.TrimSpace(namespace) == "" {
 		return "", errors.New("adapter namespace must not be blank")
+	}
+	if strings.TrimSpace(agent.NativeID) != "" {
+		return agent.NativeID, nil
 	}
 	if ref := agent.AgentSession; ref != nil && strings.TrimSpace(ref.Value) != "" {
 		switch ref.Kind {
@@ -68,6 +83,9 @@ func SessionID(namespace string, agent herdr.Agent) (string, error) {
 		case "path":
 			return fallbackID(namespace, "path", ref.Source, ref.Agent, ref.Value), nil
 		}
+	}
+	if agent.CoreID != "" && agent.TerminalID != "" {
+		return "hc:" + agent.CoreID + ":" + agent.TerminalID, nil
 	}
 	if agent.TerminalID != "" {
 		return fallbackID(namespace, "terminal", agent.Agent, agent.TerminalID), nil
@@ -98,7 +116,9 @@ type session struct {
 	agents     []herdr.Agent
 	status     string
 	started    bool
+	attached   bool
 	startAfter time.Time
+	lastText   string
 }
 
 type runner struct {
@@ -155,7 +175,18 @@ func (a *Adapter) Run(ctx context.Context) error {
 		<-watchDone
 	}()
 
+	if a.Logger == nil {
+		a.Logger = slog.Default()
+	}
 	r := runner{adapter: a, sessions: make(map[string]session)}
+	// A clean release detaches every session this adapter delivers for, leaving
+	// the sessions alive so a restarted daemon can attach again. A crash cannot
+	// detach; the server expires the attachment after the device goes inactive.
+	defer func() {
+		if ctx.Err() != nil && a.DeliveryAdapter {
+			r.detachAll(context.WithoutCancel(ctx))
+		}
+	}()
 	if len(a.PreviouslyLive) > 0 {
 		r.previousLive = make(map[string]struct{}, len(a.PreviouslyLive))
 		for _, id := range a.PreviouslyLive {
@@ -217,6 +248,10 @@ func (a *Adapter) Run(ctx context.Context) error {
 				continue
 			}
 			if err := r.execute(runCtx, command); err != nil {
+				if errors.Is(err, herdr.ErrRejected) && runCtx.Err() == nil {
+					a.Logger.Warn("herdr-core rejected an Outpost command", "command", command.ID, "type", command.Type, "error", err)
+					continue
+				}
 				return fmt.Errorf("command %q (%s): %w", command.ID, command.Type, err)
 			}
 		}
@@ -279,11 +314,15 @@ func (r *runner) reconcile(ctx context.Context, snapshot herdr.Snapshot) error {
 		previous, exists := r.sessions[id]
 		agent := current.agents[0]
 		current.started, current.startAfter = previous.started, previous.startAfter
+		current.attached, current.lastText = previous.attached, previous.lastText
 		if !exists {
 			current.startAfter = now.Add(r.adapter.SessionGracePeriod)
 		}
 		_, previouslyPublished := r.previousLive[id]
-		if !current.started && !previouslyPublished && !hasSessionRef(agent) && status(agent.AgentStatus) == "" && now.Before(current.startAfter) {
+		// A harness with a native-ID resolver that has not resolved yet waits out
+		// the grace period even when it reports a status.
+		awaiting := status(agent.AgentStatus) == "" || agent.NativePending
+		if !current.started && !previouslyPublished && !hasSessionRef(agent) && awaiting && now.Before(current.startAfter) {
 			next[id] = current
 			continue
 		}
@@ -315,6 +354,17 @@ func (r *runner) reconcile(ctx context.Context, snapshot herdr.Snapshot) error {
 				return err
 			}
 		}
+		if exists && previous.started {
+			if err := r.fallbackMessage(ctx, id, previous, &current); err != nil {
+				return err
+			}
+		}
+		if r.adapter.DeliveryAdapter && current.started && !current.attached {
+			if err := r.publish(ctx, outpost.SessionAttached, id, nil); err != nil {
+				return err
+			}
+			current.attached = true
+		}
 		next[id] = current
 	}
 	r.sessions = next
@@ -322,12 +372,31 @@ func (r *runner) reconcile(ctx context.Context, snapshot herdr.Snapshot) error {
 	return nil
 }
 
+func (r *runner) detachAll(ctx context.Context) {
+	for _, id := range sortedSessionIDs(r.sessions) {
+		current := r.sessions[id]
+		if !current.attached {
+			continue
+		}
+		// Shutdown is best effort: a closed sink only means the relay is gone.
+		_ = r.publish(ctx, outpost.SessionDetached, id, nil)
+		current.attached = false
+		r.sessions[id] = current
+	}
+}
+
 func hasSessionRef(agent herdr.Agent) bool {
+	if strings.TrimSpace(agent.NativeID) != "" {
+		return true
+	}
 	ref := agent.AgentSession
 	return ref != nil && (ref.Kind == "id" || ref.Kind == "path") && strings.TrimSpace(ref.Value) != ""
 }
 
 func hasNativeID(agent herdr.Agent) bool {
+	if strings.TrimSpace(agent.NativeID) != "" {
+		return true
+	}
 	return hasSessionRef(agent) && agent.AgentSession.Kind == "id"
 }
 
@@ -448,7 +517,7 @@ func (r *runner) execute(ctx context.Context, command Command) error {
 		}
 		return nil
 	}
-	if err := r.adapter.source.SendKeys(ctx, target.PaneID, "esc"); err != nil {
+	if err := r.adapter.source.Interrupt(ctx, target.PaneID); err != nil {
 		return fmt.Errorf("interrupt pane %q: %w", target.PaneID, err)
 	}
 	return nil
