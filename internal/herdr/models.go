@@ -22,13 +22,12 @@ type SessionRef struct {
 	Value  string `json:"value"`
 }
 
-// Agent is one live, status-reporting terminal (OSC 7501). PaneID and TerminalID
-// both carry the hc address, such as "t7" or "macbook-air/t2".
+// Agent is one live, local status-reporting terminal (OSC 7501). PaneID and
+// TerminalID both carry the hc address, such as "t7".
 type Agent struct {
 	PaneID      string `json:"pane_id"`
 	TerminalID  string `json:"terminal_id"`
 	CoreID      string `json:"core_id,omitempty"`
-	Machine     string `json:"machine,omitempty"`
 	Agent       string `json:"agent"`
 	AgentStatus string `json:"agent_status"`
 	StatusMsg   string `json:"status_msg,omitempty"`
@@ -50,9 +49,6 @@ type Agent struct {
 	// NativePending reports that the harness has a resolver but it has not
 	// found an ID yet, so a fallback identity should wait out the grace period.
 	NativePending bool `json:"native_pending,omitempty"`
-	// Remote agents live on an SSH-connected machine; their transcripts are not
-	// readable by this process.
-	Remote bool `json:"remote,omitempty"`
 }
 
 // Snapshot is the authoritative current set of agents.

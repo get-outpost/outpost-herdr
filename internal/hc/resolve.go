@@ -1,11 +1,9 @@
 package hc
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -13,12 +11,6 @@ import (
 	"sync"
 	"time"
 )
-
-// FileReader reads a text file on the core's own machine (machine "") or on an
-// SSH-connected machine, relative paths starting at that machine's home.
-type FileReader interface {
-	ReadFile(ctx context.Context, machine, path string) ([]byte, error)
-}
 
 // Resolution is what the adapter learns about a terminal's native conversation.
 type Resolution struct {
@@ -32,7 +24,6 @@ type Resolution struct {
 type resolver struct {
 	home       string
 	stateRoots func() []string // herdr-core state directories holding terminals.json
-	remote     FileReader
 	processes  func() map[int]int // pid -> ppid; nil disables descendant lookup
 
 	mu         sync.Mutex
@@ -43,10 +34,10 @@ type resolver struct {
 	termParsed map[string]coreTerminal
 }
 
-func newResolver(remote FileReader) *resolver {
+func newResolver() *resolver {
 	home, _ := os.UserHomeDir()
 	return &resolver{
-		home: home, remote: remote, processes: processTable,
+		home: home, processes: processTable,
 		stateRoots: defaultStateRoots,
 	}
 }
@@ -77,20 +68,19 @@ func defaultStateRoots() []string {
 	return roots
 }
 
-// Resolve finds the native conversation for a status-reporting terminal.
+// Resolve finds the native conversation for a local status-reporting terminal.
 // Claude (pid file, then --resume) and Pi (OSC 7577 resume records) have
 // resolvers; every other provider returns the zero Resolution and keeps a
 // namespaced fallback identity.
-func (r *resolver) Resolve(ctx context.Context, t Terminal, provider string) Resolution {
+func (r *resolver) Resolve(t Terminal, provider string) Resolution {
+	if machineOf(t.Address) != "" {
+		return Resolution{}
+	}
 	switch provider {
 	case "claude":
-		id := r.claudeID(ctx, t)
+		id := r.claudeID(t)
 		return Resolution{NativeID: id, Pending: id == ""}
 	case "pi":
-		if machineOf(t.Address) != "" {
-			// Resume records live in the remote core's state directory.
-			return Resolution{}
-		}
 		id := r.piID(t)
 		if id == "" {
 			return Resolution{Pending: true}
@@ -100,39 +90,27 @@ func (r *resolver) Resolve(ctx context.Context, t Terminal, provider string) Res
 	return Resolution{}
 }
 
-func (r *resolver) claudeID(ctx context.Context, t Terminal) string {
-	machine := machineOf(t.Address)
+func (r *resolver) claudeID(t Terminal) string {
 	fg := t.Foreground
 	if fg == nil {
 		return ""
 	}
 	if fg.PID > 0 {
-		if id := r.claudePIDFile(ctx, machine, fg.PID); id != "" {
+		if id := r.claudePIDFile(fg.PID); id != "" {
 			return id
 		}
-		if machine == "" {
-			if id := r.claudeDescendant(ctx, fg); id != "" {
-				return id
-			}
+		if id := r.claudeDescendant(fg); id != "" {
+			return id
 		}
 	}
 	return resumeArgument(fg.Argv)
 }
 
-func (r *resolver) claudePIDFile(ctx context.Context, machine string, pid int) string {
-	name := strconv.Itoa(pid) + ".json"
-	var data []byte
-	var err error
-	if machine == "" {
-		if r.home == "" {
-			return ""
-		}
-		data, err = os.ReadFile(filepath.Join(r.home, ".claude", "sessions", name))
-	} else if r.remote != nil {
-		data, err = r.remote.ReadFile(ctx, machine, path.Join(".claude", "sessions", name))
-	} else {
+func (r *resolver) claudePIDFile(pid int) string {
+	if r.home == "" {
 		return ""
 	}
+	data, err := os.ReadFile(filepath.Join(r.home, ".claude", "sessions", strconv.Itoa(pid)+".json"))
 	if err != nil {
 		return ""
 	}
@@ -148,7 +126,7 @@ func (r *resolver) claudePIDFile(ctx context.Context, machine string, pid int) s
 
 // claudeDescendant handles `fish -lic 'command claude'` wrappers: the terminal's
 // foreground leader is a shell, and Claude is its child with its own pid file.
-func (r *resolver) claudeDescendant(ctx context.Context, fg *Foreground) string {
+func (r *resolver) claudeDescendant(fg *Foreground) string {
 	if r.processes == nil || r.home == "" {
 		return ""
 	}
@@ -158,7 +136,7 @@ func (r *resolver) claudeDescendant(ctx context.Context, fg *Foreground) string 
 		if pid == fg.PID || !descends(table, pid, fg.PID) {
 			continue
 		}
-		if id := r.claudePIDFile(ctx, "", pid); id != "" {
+		if id := r.claudePIDFile(pid); id != "" {
 			found = append(found, id)
 		}
 	}
@@ -333,23 +311,4 @@ func (r *resolver) piPath(id string) string {
 		return ""
 	}
 	return matches[0]
-}
-
-// rpcFileReader reads remote files with hc's file.read RPC.
-type rpcFileReader struct{ client *Client }
-
-func (f rpcFileReader) ReadFile(ctx context.Context, machine, file string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	params := map[string]any{"path": file}
-	if machine != "" {
-		params["on"] = machine
-	}
-	var result struct {
-		Text string `json:"text"`
-	}
-	if err := f.client.Call(ctx, "file.read", params, &result, true); err != nil {
-		return nil, err
-	}
-	return []byte(result.Text), nil
 }

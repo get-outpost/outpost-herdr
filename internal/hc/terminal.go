@@ -39,6 +39,7 @@ type Terminal struct {
 
 // machineOf returns the SSH-connected machine name of an address such as
 // "macbook-air/t2"; local addresses have none.
+// outpost-herdr ignores remote addresses: each machine runs its own daemon.
 func machineOf(address string) string {
 	if i := strings.LastIndex(address, "/"); i > 0 {
 		return address[:i]

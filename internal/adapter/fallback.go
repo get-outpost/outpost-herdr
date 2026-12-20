@@ -20,7 +20,7 @@ const (
 // hasTranscript reports whether the transcript manager can tail this agent's
 // conversation from a local file, so that screen fallbacks would duplicate it.
 func hasTranscript(agent herdr.Agent) bool {
-	return !agent.Remote && agent.AgentSession != nil && strings.TrimSpace(agent.AgentSession.Value) != ""
+	return agent.AgentSession != nil && strings.TrimSpace(agent.AgentSession.Value) != ""
 }
 
 // fallbackMessage surfaces OSC 7501 status.msg, or else a terminal.read

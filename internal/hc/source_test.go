@@ -88,7 +88,6 @@ func TestSnapshotKeepsOnlyReportingAgentsAndMapsStatus(t *testing.T) {
 	want := map[string][3]string{
 		"t4": {"claude", "idle", "core-1"}, "t5": {"codex", "blocked", "core-1"},
 		"t6": {"opencode", "working", "core-1"}, "t7": {"antigravity", "", "core-1"},
-		"box/t8": {"pi", "blocked", "core-1"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("agents = %v, want %v", got, want)
@@ -184,31 +183,34 @@ func TestMissedNoticeCarryingSnapshotReplacesState(t *testing.T) {
 
 func TestControlsUseTerminalRPCs(t *testing.T) {
 	isolated(t)
-	core := newFakeCore(t, agentTerminal("box/t2", "claude-code", "idle"), Terminal{Address: "t1", State: "live"})
+	core := newFakeCore(t, agentTerminal("t2", "claude-code", "idle"), Terminal{Address: "t1", State: "live"})
 	source := NewSource(core, Options{})
 	t.Cleanup(source.Close)
 	ctx := context.Background()
-	if err := source.Prompt(ctx, "box/t2", "  keep  "); err != nil {
+	if err := source.Prompt(ctx, "t2", "  keep  "); err != nil {
 		t.Fatal(err)
 	}
-	if err := source.Interrupt(ctx, "box/t2"); err != nil {
+	if err := source.Interrupt(ctx, "t2"); err != nil {
 		t.Fatal(err)
 	}
-	if text, err := source.Read(ctx, "box/t2"); err != nil || text != "screen text" {
+	if text, err := source.Read(ctx, "t2"); err != nil || text != "screen text" {
 		t.Fatalf("Read = %q, %v", text, err)
 	}
-	agent, err := source.GetAgent(ctx, "box/t2")
-	if err != nil || agent.Agent != "claude" || agent.Machine != "box" || !agent.Remote {
+	agent, err := source.GetAgent(ctx, "t2")
+	if err != nil || agent.Agent != "claude" {
 		t.Fatalf("GetAgent = %#v, %v", agent, err)
+	}
+	if _, err := source.GetAgent(ctx, "box/t2"); !errors.Is(err, herdr.ErrRejected) {
+		t.Fatalf("remote terminal must be rejected: %v", err)
 	}
 	if _, err := source.GetAgent(ctx, "t1"); !errors.Is(err, herdr.ErrRejected) {
 		t.Fatalf("plain shell must not be an agent: %v", err)
 	}
 	send := core.callsTo("terminal.send")
-	if len(send) != 1 || send[0].Params["terminal"] != "box/t2" || send[0].Params["text"] != "  keep  " {
+	if len(send) != 1 || send[0].Params["terminal"] != "t2" || send[0].Params["text"] != "  keep  " {
 		t.Fatalf("terminal.send = %#v", send)
 	}
-	if got := core.callsTo("terminal.interrupt"); len(got) != 1 || got[0].Params["terminal"] != "box/t2" {
+	if got := core.callsTo("terminal.interrupt"); len(got) != 1 || got[0].Params["terminal"] != "t2" {
 		t.Fatalf("terminal.interrupt = %#v", got)
 	}
 }
@@ -247,26 +249,25 @@ func TestClaudeResolutionLocalPIDFileResumeAndWrapper(t *testing.T) {
 	write("7", "mismatched")
 	os.WriteFile(filepath.Join(sessions, "8.json"), []byte(`{"pid":9,"sessionId":"wrong-pid"}`), 0o600)
 
-	r := newResolver(nil)
+	r := newResolver()
 	r.processes = func() map[int]int { return map[int]int{9001: 5000, 5000: 1} }
-	ctx := context.Background()
 	withPID := agentTerminal("t1", "claude-code", "idle")
-	if got := r.Resolve(ctx, withPID, "claude"); got.NativeID != "pid-file-session" {
+	if got := r.Resolve(withPID, "claude"); got.NativeID != "pid-file-session" {
 		t.Fatalf("pid file resolution = %#v", got)
 	}
 	resume := agentTerminal("t2", "claude-code", "idle")
 	resume.Foreground = &Foreground{PID: 31337, Argv: []string{"claude", "--resume", "39e043c6-e6fb-4064-880c-c1f805f4bfeb"}}
-	if got := r.Resolve(ctx, resume, "claude"); got.NativeID != "39e043c6-e6fb-4064-880c-c1f805f4bfeb" {
+	if got := r.Resolve(resume, "claude"); got.NativeID != "39e043c6-e6fb-4064-880c-c1f805f4bfeb" {
 		t.Fatalf("--resume resolution = %#v", got)
 	}
 	wrapper := agentTerminal("t3", "claude-code", "idle")
 	wrapper.Foreground = &Foreground{PID: 5000, Name: "fish", Argv: []string{"fish", "-lic", "command claude"}}
-	if got := r.Resolve(ctx, wrapper, "claude"); got.NativeID != "wrapped-session" {
+	if got := r.Resolve(wrapper, "claude"); got.NativeID != "wrapped-session" {
 		t.Fatalf("wrapper descendant resolution = %#v", got)
 	}
 	mismatch := agentTerminal("t4", "claude-code", "idle")
 	mismatch.Foreground = &Foreground{PID: 8, Argv: []string{"claude"}}
-	if got := r.Resolve(ctx, mismatch, "claude"); got.NativeID != "" || !got.Pending {
+	if got := r.Resolve(mismatch, "claude"); got.NativeID != "" || !got.Pending {
 		t.Fatalf("a pid file for another pid must not resolve: %#v", got)
 	}
 }
@@ -291,39 +292,35 @@ func TestPiResolutionFromResumeRecords(t *testing.T) {
 	file := filepath.Join(project, "2026-12-19T15-49-07-442Z_new-uuid.jsonl")
 	os.WriteFile(file, []byte("{}\n"), 0o600)
 
-	r := newResolver(nil)
+	r := newResolver()
 	pi := agentTerminal("t1", "pi", "idle")
-	got := r.Resolve(context.Background(), pi, "pi")
+	got := r.Resolve(pi, "pi")
 	if got.NativeID != "new-uuid" || got.Path != file {
 		t.Fatalf("pi resolution = %#v", got)
 	}
-	if got := r.Resolve(context.Background(), agentTerminal("t2", "pi", "idle"), "pi"); got.NativeID != "" || !got.Pending {
+	if got := r.Resolve(agentTerminal("t2", "pi", "idle"), "pi"); got.NativeID != "" || !got.Pending {
 		t.Fatalf("terminal without a record must stay pending: %#v", got)
 	}
-	if got := r.Resolve(context.Background(), agentTerminal("t1", "codex", "idle"), "codex"); got != (Resolution{}) {
+	if got := r.Resolve(agentTerminal("t1", "codex", "idle"), "codex"); got != (Resolution{}) {
 		t.Fatalf("codex has no resolver: %#v", got)
 	}
 }
 
-func TestRemoteClaudeResolutionUsesFileReadAndCachesIt(t *testing.T) {
+func TestRemoteTerminalsAndEventsAreIgnored(t *testing.T) {
 	isolated(t)
 	remote := agentTerminal("box/t2", "claude-code", "idle")
-	core := newFakeCore(t, remote)
-	core.files["box|.claude/sessions/4242.json"] = `{"pid":4242,"sessionId":"remote-session"}`
+	core := newFakeCore(t, remote, agentTerminal("t1", "pi", "idle"))
 	w := watch(t, NewSource(core, Options{}))
-	agent := w.next(t).Agents[0]
-	if agent.NativeID != "remote-session" || !agent.Remote || agent.AgentSession != nil {
-		t.Fatalf("remote agent = %#v", agent)
-	}
-	reads := core.callsTo("file.read")
-	if len(reads) != 1 || reads[0].Params["on"] != "box" || reads[0].Params["path"] != ".claude/sessions/4242.json" {
-		t.Fatalf("file.read = %#v", reads)
+	agents := w.next(t).Agents
+	if len(agents) != 1 || agents[0].TerminalID != "t1" {
+		t.Fatalf("expected only local terminal, got %#v", agents)
 	}
 	waitFor(t, func() bool { return core.subscribeCount() == 1 })
-	core.event("box/t2", "turn", map[string]any{"state": "idle", "turn": 2})
-	w.next(t)
-	if n := len(core.callsTo("file.read")); n != 1 {
-		t.Fatalf("remote resolution not cached: %d reads", n)
+	core.event("box/t2", "status", map[string]any{"reported": true, "status": map[string]any{"app": "claude-code", "state": "working"}})
+	core.event("box/t3", "created", map[string]any{})
+	w.nothing(t)
+	if n := len(core.callsTo("terminal.get")); n != 0 {
+		t.Fatalf("unexpected terminal.get for remote address: %d", n)
 	}
 }
 

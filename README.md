@@ -2,7 +2,8 @@
 
 A Go daemon that mirrors the coding agents running in
 [herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) terminals as Outpost
-sessions. It covers local terminals and SSH-connected machines. It routes phone
+sessions. It manages local terminals only; each machine runs its own
+`outpost-herdr` instance with its own plugin device token. It routes phone
 messages and interrupts back to the terminals. It uses the public
 [`outpost-go v0.2.0`](https://github.com/get-outpost/outpost-go) SDK, with no
 server internal imports and no local module replacements.
@@ -15,9 +16,9 @@ old adapter for legacy `herdr` 0.9.5, which is dropped.
 
 - **Transport.** It speaks `hc`'s OpenRPC 1.3.2 JSON-RPC protocol (generation 1)
   through `hc connect` over stdio, or through an explicit Unix socket.
-  `events.subscribe` returns an atomic snapshot (`seq`, `terminals[]`, including
-  `machine/t7` addresses), then ordered `event` notifications. Events with a
-  `seq` at or below the snapshot are ignored. A `heartbeat` is expected every
+  `events.subscribe` returns an atomic snapshot (`seq`, `terminals[]`), then
+  ordered `event` notifications. Remote SSH addresses (`machine/t7`) are
+  ignored. Events with a `seq` at or below the snapshot are ignored. A `heartbeat` is expected every
   15 s; 45 s of silence, a broken stream, a notification backlog or a `missed`
   notice resubscribes and emits a fresh authoritative snapshot.
 - **Agent filter.** Only live terminals that report OSC 7501 status are agents.
@@ -52,7 +53,6 @@ terminal's `foreground` (pid, argv, cwd):
 | --- | --- | --- |
 | Claude Code (`claude-code`) | `~/.claude/sessions/<foreground.pid>.json` (`sessionId`), then a descendant process of a shell wrapper, then `--resume <uuid>` in `foreground.argv` | `~/.claude/projects/*/<id>.jsonl`, assistant messages only (the hook owns user messages) |
 | Pi (`pi`) | The newest OSC 7577 resume record of the terminal in `~/.local/state/herdr-core/<session>/terminals.json` (`resume.words.<pid>.record.argv`, `--session <uuid>`) | `~/.pi/agent/sessions/*/*_<uuid>.jsonl` |
-| Claude on an SSH machine | `.claude/sessions/<pid>.json` read with `hc`'s `file.read` RPC (`on` = machine), then `--resume` | Not tailed (see below) |
 | Everything else | None | None |
 
 A resolved native ID is the Outpost `session_id`, so the adapter and the native
@@ -61,7 +61,7 @@ an ID yet waits out `--session-grace` (default 10 s) before it starts under a
 fallback identity.
 
 Without a native ID, the session ID is `hc:<core_id>:<address>`, for example
-`hc:2447f682...:macbook-air/t2`. If a native ID appears later, the fallback gets
+`hc:2447f682...:t2`. If a native ID appears later, the fallback gets
 `session.deleted` (a tombstone) before the native session starts.
 
 **Fallback messages.** When a session has no locally readable transcript, a turn
@@ -71,9 +71,6 @@ that completes (`working` to `idle`, or a higher `turn`) or an agent that become
 of a `terminal.read` screen snapshot. The message ID is stable per session, turn
 and kind. Only transitions seen in this run post, so a restart reposts nothing.
 Sessions with a local transcript do not use this path.
-
-Remote SSH terminals resolve Claude IDs with `file.read`, but their JSONL files
-are **not tailed** yet. They use the fallback messages above.
 
 ## Run the daemon
 
@@ -99,8 +96,9 @@ hook and this daemon through the same login config. Never commit tokens or put
 them in service manifests.
 
 By default the daemon runs `hc connect` (with `--session` when set, otherwise the
-`HC_SESSION` default), so SSH-linked machines and the default session resolve the
-same way as in the `hc` CLI. `--socket` connects to an explicit hc Unix socket.
+`HC_SESSION` default). `--socket` connects to an explicit hc Unix socket. SSH
+terminals connected to the local core are skipped so each host manages only its
+own terminals and transcripts.
 
 Keep `--namespace` stable and unique per machine, hc session and observation
 scope. It defaults to `hostname:hc:<session>`. Run **only one daemon per
@@ -113,7 +111,7 @@ cursor is meaningful only within its original account log.
 | `--session` | `$HC_SESSION` | hc session passed to `hc connect` |
 | `--socket` | none | Explicit hc Unix socket instead of `hc connect` |
 | `--namespace` | `hostname:hc:session` | Fallback identity and durable state scope |
-| `--terminal` (`--pane`) | All agents | Observe only this address (`t7`, `box/t2`); use a distinct namespace |
+| `--terminal` (`--pane`) | All agents | Observe only this local address (`t7`); use a distinct namespace |
 | `--session-grace` | `10s` | Delay unpublished agents without a native ID; `0` disables |
 | `--queue-size` | `256` | Maximum queued publications; overflow stops the daemon |
 | `--command-max-age` | `2m` | Drop older message/interrupt commands based on envelope `ts` |
@@ -171,10 +169,8 @@ previously live IDs absent from it receive `session.ended`. Live agents are
 re-synced with `session.updated {status,title,cwd}`; an unknown status is omitted
 rather than fabricated. Those sessions then attach again.
 
-A session disappears from the snapshot when its terminal finishes, is removed, or
-its machine drops out of the core's view. The adapter cannot tell these apart and
-publishes `session.ended` for all of them. An SSH machine that is down at startup
-therefore ends its previously live sessions.
+A session disappears from the snapshot when its terminal finishes or is removed,
+and receives `session.ended`.
 
 ## Native conversation content
 
@@ -296,7 +292,7 @@ go build ./cmd/outpost-herdr
 ```
 
 Tests use an in-memory fake `hc` JSON-RPC core (hello, `events.subscribe`,
-`terminal.*`, `file.read`), in-memory agent sources and HTTP/WebSocket relay
+`terminal.*`), in-memory agent sources and HTTP/WebSocket relay
 servers; they never touch a real core. Timer tests use `testing/synctest`.
 `dry-run --snapshot` and `dry-run` only read from a live core. Live E2E must use
 its **own scratch terminal/agent** and an isolated namespace/state directory;

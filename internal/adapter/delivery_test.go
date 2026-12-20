@@ -208,20 +208,20 @@ func TestFallbackMessagesOnTurnCompletionAndBlocked(t *testing.T) {
 	}
 }
 
-func TestFallbackMessagesSkipLocalTranscriptsButCoverRemoteOnes(t *testing.T) {
+func TestFallbackMessagesSkipAgentsWithTranscripts(t *testing.T) {
 	source, sink := newFakeSource(), NewMemorySink(1)
 	runConfiguredAdapter(t, deliveryAdapter(source, sink), source)
-	local := hcAgent("t1", "working")
-	local.AgentSession = &herdr.SessionRef{Kind: "id", Value: "native-local", Agent: "codex"}
-	remote := hcAgent("box/t2", "working")
-	remote.Remote, remote.NativeID = true, "native-remote"
-	remote.AgentSession = nil
-	source.apply(t, local, remote)
-	local.AgentStatus, remote.AgentStatus, remote.StatusMsg = "idle", "idle", "done remotely"
-	local.StatusMsg = "must not appear"
-	source.apply(t, local, remote)
+	withTranscript := hcAgent("t1", "working")
+	withTranscript.AgentSession = &herdr.SessionRef{Kind: "id", Value: "native-local", Agent: "codex"}
+	withoutTranscript := hcAgent("t2", "working")
+	withoutTranscript.NativeID = "native-fallback"
+	withoutTranscript.AgentSession = nil
+	source.apply(t, withTranscript, withoutTranscript)
+	withTranscript.AgentStatus, withoutTranscript.AgentStatus, withoutTranscript.StatusMsg = "idle", "idle", "done via status"
+	withTranscript.StatusMsg = "must not appear"
+	source.apply(t, withTranscript, withoutTranscript)
 	got := messages(sink.Events())
-	if len(got) != 1 || got[0].SessionID != "native-remote" || got[0].Payload["text"] != "done remotely" {
+	if len(got) != 1 || got[0].SessionID != "native-fallback" || got[0].Payload["text"] != "done via status" {
 		t.Fatalf("messages = %#v", got)
 	}
 }

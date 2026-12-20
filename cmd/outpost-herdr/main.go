@@ -43,7 +43,7 @@ func run() error {
 	flags.StringVar(&options.hcPath, "hc", "hc", "hc binary used for `hc connect`")
 	flags.StringVar(&options.session, "session", os.Getenv("HC_SESSION"), "hc session for `hc connect` (default: hc's default session)")
 	flags.StringVar(&options.namespace, "namespace", "", "stable machine/session identity (default: hostname:hc:session)")
-	flags.StringVar(&options.terminal, "terminal", "", "observe only this terminal address, such as t7 or box/t2; use a distinct namespace for each scope")
+	flags.StringVar(&options.terminal, "terminal", "", "observe only this local terminal address, such as t7; use a distinct namespace for each scope")
 	flags.StringVar(&options.terminal, "pane", "", "deprecated alias for --terminal")
 	flags.DurationVar(&options.sessionGrace, "session-grace", adapter.DefaultSessionGracePeriod, "wait for a session reference or known status before fallback publication (0 disables)")
 	commands := flags.Bool("commands", false, "dry-run only: execute command JSON lines from stdin")

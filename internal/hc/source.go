@@ -9,7 +9,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/get-outpost/outpost-herdr/internal/herdr"
@@ -23,7 +22,6 @@ const (
 	interruptTimeout = 30 * time.Second
 	minBackoff       = 200 * time.Millisecond
 	maxBackoff       = 5 * time.Second
-	remoteTTL        = 30 * time.Second
 )
 
 // Options configures a Source. Zero values select sensible defaults.
@@ -31,22 +29,13 @@ type Options struct {
 	Logger *slog.Logger
 }
 
-// Source implements herdr.Source on herdr-core.
+// Source implements herdr.Source on herdr-core for this machine's local terminals.
+// SSH-connected machines run their own outpost-herdr instance and are ignored here.
 type Source struct {
 	dialer   Dialer
 	client   *Client
 	resolver *resolver
 	logger   *slog.Logger
-
-	cacheMu sync.Mutex
-	remote  map[string]cached
-}
-
-type cached struct {
-	key   string
-	res   Resolution
-	at    time.Time
-	tries int
 }
 
 var _ herdr.Source = (*Source)(nil)
@@ -59,8 +48,7 @@ func NewSource(dialer Dialer, options Options) *Source {
 	client := NewClient(dialer)
 	return &Source{
 		dialer: dialer, client: client, logger: logger,
-		resolver: newResolver(rpcFileReader{client: client}),
-		remote:   make(map[string]cached),
+		resolver: newResolver(),
 	}
 }
 
@@ -134,12 +122,15 @@ func (s *Source) watchOnce(ctx context.Context, consume func(herdr.Snapshot) err
 	coreID := c.hello.Core.ID
 	terminals := make(map[string]Terminal, len(sub.Terminals))
 	for _, t := range sub.Terminals {
+		if machineOf(t.Address) != "" {
+			continue
+		}
 		terminals[t.Address] = t
 	}
 	seq := sub.Seq
 
 	emit := func() error {
-		agents := s.build(ctx, coreID, terminals)
+		agents := s.build(coreID, terminals)
 		if *emitted && reflect.DeepEqual(agents, *last) {
 			return nil
 		}
@@ -217,6 +208,9 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 		}
 		clear(terminals)
 		for _, t := range fresh.Terminals {
+			if machineOf(t.Address) != "" {
+				continue
+			}
 			terminals[t.Address] = t
 		}
 		*seq = fresh.Seq
@@ -234,7 +228,7 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 	}
 	*seq = event.Seq
 	address := event.Terminal
-	if address == "" {
+	if address == "" || machineOf(address) != "" {
 		return false, nil
 	}
 	current, known := terminals[address]
@@ -313,41 +307,31 @@ func (s *Source) refresh(ctx context.Context, c *conn, address string, terminals
 	}
 }
 
-// build converts the terminal map into the adapter's agents, sorted by address.
-func (s *Source) build(ctx context.Context, coreID string, terminals map[string]Terminal) []herdr.Agent {
+// build converts the local terminal map into the adapter's agents, sorted by address.
+func (s *Source) build(coreID string, terminals map[string]Terminal) []herdr.Agent {
 	addresses := make([]string, 0, len(terminals))
 	for address, t := range terminals {
-		if t.ReportsStatus() {
+		if machineOf(address) == "" && t.ReportsStatus() {
 			addresses = append(addresses, address)
 		}
 	}
 	sort.Strings(addresses)
 	agents := make([]herdr.Agent, 0, len(addresses))
-	live := make(map[string]struct{}, len(addresses))
 	for _, address := range addresses {
-		agents = append(agents, s.agent(ctx, coreID, terminals[address]))
-		live[address] = struct{}{}
+		agents = append(agents, s.agent(coreID, terminals[address]))
 	}
-	s.cacheMu.Lock()
-	for address := range s.remote {
-		if _, ok := live[address]; !ok {
-			delete(s.remote, address)
-		}
-	}
-	s.cacheMu.Unlock()
 	return agents
 }
 
-func (s *Source) agent(ctx context.Context, coreID string, t Terminal) herdr.Agent {
+func (s *Source) agent(coreID string, t Terminal) herdr.Agent {
 	provider := Provider(t.Status.App)
-	machine := machineOf(t.Address)
-	res := s.resolve(ctx, t, provider)
+	res := s.resolver.Resolve(t, provider)
 	agent := herdr.Agent{
-		PaneID: t.Address, TerminalID: t.Address, CoreID: coreID, Machine: machine,
+		PaneID: t.Address, TerminalID: t.Address, CoreID: coreID,
 		Agent: provider, AgentStatus: NormalizeState(t.Status.State),
 		StatusMsg: strings.TrimSpace(t.Status.Msg), Turn: t.Turn, Cwd: t.Cwd,
 		Title: firstNonblank(t.Status.Title, t.Title), NativeID: res.NativeID,
-		NativePending: res.Pending, Remote: machine != "",
+		NativePending: res.Pending,
 	}
 	if t.Name != nil {
 		agent.Name = *t.Name
@@ -359,44 +343,13 @@ func (s *Source) agent(ctx context.Context, coreID string, t Terminal) herdr.Age
 		agent.ForegroundCwd = t.Foreground.Cwd
 	}
 	switch {
-	case res.NativeID == "" || machine != "":
+	case res.NativeID == "":
 	case res.Path != "":
 		agent.AgentSession = &herdr.SessionRef{Source: "hc", Agent: provider, Kind: "path", Value: res.Path}
 	case provider == "claude":
 		agent.AgentSession = &herdr.SessionRef{Source: "hc", Agent: provider, Kind: "id", Value: res.NativeID}
 	}
 	return agent
-}
-
-func (s *Source) resolve(ctx context.Context, t Terminal, provider string) Resolution {
-	if machineOf(t.Address) == "" {
-		return s.resolver.Resolve(ctx, t, provider)
-	}
-	// Remote resolution costs an RPC per file: cache it, retrying misses with
-	// backoff and refreshing hits after a TTL.
-	key := provider
-	if t.Foreground != nil {
-		key += fmt.Sprintf("|%d|%s", t.Foreground.PID, strings.Join(t.Foreground.Argv, "\x00"))
-	}
-	s.cacheMu.Lock()
-	entry, ok := s.remote[t.Address]
-	s.cacheMu.Unlock()
-	wait := remoteTTL
-	if ok && entry.res.NativeID == "" {
-		wait = min(time.Duration(1<<min(entry.tries, 5))*time.Second, time.Minute)
-	}
-	if ok && entry.key == key && time.Since(entry.at) < wait {
-		return entry.res
-	}
-	res := s.resolver.Resolve(ctx, t, provider)
-	tries := 0
-	if ok && entry.key == key && res.NativeID == "" {
-		tries = entry.tries + 1
-	}
-	s.cacheMu.Lock()
-	s.remote[t.Address] = cached{key: key, res: res, at: time.Now(), tries: tries}
-	s.cacheMu.Unlock()
-	return res
 }
 
 func firstNonblank(values ...string) string {
@@ -408,9 +361,12 @@ func firstNonblank(values ...string) string {
 	return ""
 }
 
-// GetAgent re-reads one terminal and converts it, failing with ErrRejected when
-// it is gone or no longer reports status.
+// GetAgent re-reads one local terminal and converts it, failing with ErrRejected
+// when it is remote, gone, or no longer reports status.
 func (s *Source) GetAgent(ctx context.Context, address string) (herdr.Agent, error) {
+	if machineOf(address) != "" {
+		return herdr.Agent{}, fmt.Errorf("%w: remote terminal %s is not managed by this host", herdr.ErrRejected, address)
+	}
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	var t Terminal
@@ -424,7 +380,7 @@ func (s *Source) GetAgent(ctx context.Context, address string) (herdr.Agent, err
 	if err != nil {
 		return herdr.Agent{}, err
 	}
-	return s.agent(ctx, coreID, t), nil
+	return s.agent(coreID, t), nil
 }
 
 // Prompt pastes text and presses Enter with terminal.send. hc waits for unsent
