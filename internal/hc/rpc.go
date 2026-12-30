@@ -110,8 +110,11 @@ func (e *RPCError) Error() string {
 	return "hc: " + e.Message
 }
 
-// Is makes every application error match herdr.ErrRejected.
-func (e *RPCError) Is(target error) bool { return target == herdr.ErrRejected }
+// Is makes every application error match herdr.ErrRejected, and a refusal by a
+// blocked terminal also match herdr.ErrBlocked.
+func (e *RPCError) Is(target error) bool {
+	return target == herdr.ErrRejected || (target == herdr.ErrBlocked && e.Kind == "blocked")
+}
 
 // Notification is a server-initiated message (event, heartbeat, missed, ...).
 type Notification struct {

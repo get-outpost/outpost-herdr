@@ -20,7 +20,10 @@ old adapter for legacy `herdr` 0.9.5, which is dropped.
   ordered `event` notifications. Remote SSH addresses (`machine/t7`) are
   ignored. Events with a `seq` at or below the snapshot are ignored. A `heartbeat` is expected every
   15 s; 45 s of silence, a broken stream, a notification backlog or a `missed`
-  notice resubscribes and emits a fresh authoritative snapshot.
+  notice resubscribes and emits a fresh authoritative snapshot. `hc` answers no
+  other request on a subscribed connection and handles requests on any other
+  connection one at a time, so events, terminal lookups and commands each use
+  their own connection.
 - **Agent filter.** Only live terminals that report OSC 7501 status are agents.
   Plain shells, one-off jobs and exited programs are ignored.
 - **Status.** `status.app` maps to a provider (`claude-code` becomes `claude`;
@@ -150,9 +153,23 @@ already executed prompt or interrupt. There are no automatic command retries.
 
 Before each command the adapter re-reads the terminal (`terminal.get`) and checks
 that it still carries the same session. `terminal.send` waits for unsent local
-drafts and refuses `blocked` terminals; `terminal.interrupt` sends `Esc` to
-status-reporting agents. A refusal from `hc` is logged and the daemon continues.
-A transport error during a command is fatal and is not retried.
+drafts. A transport error during a command is fatal and is not retried.
+
+**Messages to a blocked agent are held.** `terminal.send` refuses a `blocked`
+terminal before it types anything, so the daemon keeps the message in memory and
+delivers it after the decision, in order with later messages for that session.
+It is dropped when it is older than `--command-max-age`, when a later interrupt
+arrives, or on a clean shutdown.
+
+**Interrupts are checked.** `terminal.interrupt` sends `Esc` to status-reporting
+agents and reports the effect. If the agent still works after 3 s, `Esc` is sent
+once more, because with vim keys the first one only leaves insert mode. Any other
+stop key is never repeated.
+
+A message or interrupt that did not take effect is logged and published as
+`notification.created {title, message, command_id}`, so the user sees it in the
+session. A held message is dropped without a notice if its session ends or the
+daemon crashes.
 
 ## Durable lifecycle recovery
 
