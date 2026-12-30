@@ -13,6 +13,11 @@ import (
 // per-command failure, not evidence that the transport is broken.
 var ErrRejected = errors.New("herdr-core rejected the request")
 
+// ErrBlocked marks a prompt that herdr-core refused, without typing anything,
+// because the agent is waiting for a decision. Every ErrBlocked is also an
+// ErrRejected, but the same prompt can succeed once the decision is made.
+var ErrBlocked = errors.New("agent is waiting for a decision")
+
 // SessionRef is the transcript source of an agent. Kind "id" names a native
 // conversation ID (Claude, Codex); kind "path" names a transcript file (Pi).
 type SessionRef struct {

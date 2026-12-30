@@ -20,6 +20,8 @@ const (
 	callTimeout      = 5 * time.Second
 	sendTimeout      = 60 * time.Second // terminal.send waits for unsent drafts
 	interruptTimeout = 30 * time.Second
+	interruptWatch   = 3 * time.Second // how long hc watches one stop key for an effect
+	interruptPresses = 2
 	minBackoff       = 200 * time.Millisecond
 	maxBackoff       = 5 * time.Second
 )
@@ -32,8 +34,13 @@ type Options struct {
 // Source implements herdr.Source on herdr-core for this machine's local terminals.
 // SSH-connected machines run their own outpost-herdr instance and are ignored here.
 type Source struct {
-	dialer   Dialer
-	client   *Client
+	dialer Dialer
+	client *Client // commands and reads
+	// lookups serves the watcher's terminal.get calls. hc answers nothing else
+	// on a connection that called events.subscribe, and it handles requests on
+	// other connections one at a time, so a send that waits for a draft would
+	// stall lookups that shared its connection.
+	lookups  *Client
 	resolver *resolver
 	logger   *slog.Logger
 }
@@ -45,15 +52,17 @@ func NewSource(dialer Dialer, options Options) *Source {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	client := NewClient(dialer)
 	return &Source{
-		dialer: dialer, client: client, logger: logger,
+		dialer: dialer, client: NewClient(dialer), lookups: NewClient(dialer), logger: logger,
 		resolver: newResolver(),
 	}
 }
 
-// Close releases the shared request connection.
-func (s *Source) Close() { s.client.Close() }
+// Close releases the request connections.
+func (s *Source) Close() {
+	s.client.Close()
+	s.lookups.Close()
+}
 
 // CoreID returns the connected core's permanent ID.
 func (s *Source) CoreID(ctx context.Context) (string, error) { return s.client.CoreID(ctx) }
@@ -173,7 +182,7 @@ func (s *Source) watchOnce(ctx context.Context, consume func(herdr.Snapshot) err
 			silence.Reset(heartbeatTimeout)
 			dirty := false
 			for {
-				changed, err := s.handle(ctx, c, note, terminals, &seq)
+				changed, err := s.handle(ctx, note, terminals, &seq)
 				if err != nil {
 					return true, err
 				}
@@ -196,7 +205,7 @@ func (s *Source) watchOnce(ctx context.Context, consume func(herdr.Snapshot) err
 
 // handle folds one notification into the terminal map. It reports whether the
 // map changed. A non-nil error forces a resubscribe.
-func (s *Source) handle(ctx context.Context, c *conn, note Notification, terminals map[string]Terminal, seq *uint64) (bool, error) {
+func (s *Source) handle(ctx context.Context, note Notification, terminals map[string]Terminal, seq *uint64) (bool, error) {
 	switch note.Method {
 	case "heartbeat":
 		return false, nil
@@ -241,14 +250,14 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 		return existed, nil
 	case "status":
 		if !known {
-			return s.refresh(ctx, c, address, terminals)
+			return s.refresh(ctx, address, terminals)
 		}
 		var data struct {
 			Reported *bool   `json:"reported"`
 			Status   *Status `json:"status"`
 		}
 		if json.Unmarshal(event.Data, &data) != nil {
-			return s.refresh(ctx, c, address, terminals)
+			return s.refresh(ctx, address, terminals)
 		}
 		appChanged := (current.Status == nil) != (data.Status == nil) ||
 			(current.Status != nil && data.Status != nil && current.Status.App != data.Status.App)
@@ -259,7 +268,7 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 		terminals[address] = current
 		if appChanged {
 			// A program started or exited: the foreground changed with it.
-			return s.refresh(ctx, c, address, terminals)
+			return s.refresh(ctx, address, terminals)
 		}
 		return true, nil
 	case "turn":
@@ -267,7 +276,7 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 			Turn uint64 `json:"turn"`
 		}
 		if !known || json.Unmarshal(event.Data, &data) != nil {
-			return s.refresh(ctx, c, address, terminals)
+			return s.refresh(ctx, address, terminals)
 		}
 		current.Turn = data.Turn
 		terminals[address] = current
@@ -277,7 +286,7 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 			Labels map[string]string `json:"labels"`
 		}
 		if !known || json.Unmarshal(event.Data, &data) != nil {
-			return s.refresh(ctx, c, address, terminals)
+			return s.refresh(ctx, address, terminals)
 		}
 		current.Labels = data.Labels
 		terminals[address] = current
@@ -285,14 +294,14 @@ func (s *Source) handle(ctx context.Context, c *conn, note Notification, termina
 	}
 	// created, lost, restarted, keep, finished, title and anything newer:
 	// ask the core for the terminal's current facts.
-	return s.refresh(ctx, c, address, terminals)
+	return s.refresh(ctx, address, terminals)
 }
 
-func (s *Source) refresh(ctx context.Context, c *conn, address string, terminals map[string]Terminal) (bool, error) {
+func (s *Source) refresh(ctx context.Context, address string, terminals map[string]Terminal) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 	var t Terminal
-	err := c.call(ctx, "terminal.get", map[string]any{"terminal": address}, &t)
+	err := s.lookups.Call(ctx, "terminal.get", map[string]any{"terminal": address}, &t, true)
 	var rpcErr *RPCError
 	switch {
 	case err == nil:
@@ -391,11 +400,32 @@ func (s *Source) Prompt(ctx context.Context, address, text string) error {
 	return s.client.Call(ctx, "terminal.send", map[string]any{"terminal": address, "text": text}, nil, false)
 }
 
-// Interrupt calls terminal.interrupt, which sends the harness's stop key.
+// Interrupt calls terminal.interrupt, which sends the harness's stop key and
+// reports what happened. One Esc is not always enough: with vim keys in insert
+// mode, Claude Code only leaves insert mode. Esc is therefore pressed once more
+// if the agent keeps working. Any other key, such as ctrl+c, could end the
+// program when repeated and is pressed once. An agent that still works after
+// that is reported as ErrRejected.
 func (s *Source) Interrupt(ctx context.Context, address string) error {
 	ctx, cancel := context.WithTimeout(ctx, interruptTimeout)
 	defer cancel()
-	return s.client.Call(ctx, "terminal.interrupt", map[string]any{"terminal": address}, nil, false)
+	params := map[string]any{"terminal": address, "timeout": interruptWatch.Seconds()}
+	for range interruptPresses {
+		var result struct {
+			Outcome string `json:"outcome"`
+			Key     string `json:"key"`
+		}
+		if err := s.client.Call(ctx, "terminal.interrupt", params, &result, false); err != nil {
+			return err
+		}
+		if result.Outcome != "still_working" {
+			return nil
+		}
+		if result.Key != "esc" {
+			break
+		}
+	}
+	return fmt.Errorf("%w: agent is still working after the stop key", herdr.ErrRejected)
 }
 
 // Read returns the terminal's screen text.

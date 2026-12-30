@@ -125,15 +125,18 @@ type runner struct {
 	adapter      *Adapter
 	sessions     map[string]session
 	previousLive map[string]struct{}
+	held         []Command
 }
 
 // Run watches snapshots and commands until cancellation or an error. Commands
 // remain queued until the first snapshot establishes local session ownership.
 // Reconciliation and execution share one consumer, so that local ownership
 // cannot change halfway through a command. Every executable command revalidates
-// its target with GetAgent. Command errors are returned with their ID; commands
-// are never retried. Unsupported, foreign, approval, and encrypted commands are
-// ignored. Concurrent Run calls are rejected; each later Run starts fresh.
+// its target with GetAgent. Command errors are returned with their ID. Commands
+// are never retried, except messages that a blocked agent refused before anything
+// was typed; those are held (see held.go). Unsupported, foreign, approval, and
+// encrypted commands are ignored. Concurrent Run calls are rejected; each later
+// Run starts fresh.
 func (a *Adapter) Run(ctx context.Context) error {
 	if strings.TrimSpace(a.namespace) == "" {
 		return errors.New("adapter namespace must not be blank")
@@ -183,7 +186,11 @@ func (a *Adapter) Run(ctx context.Context) error {
 	// the sessions alive so a restarted daemon can attach again. A crash cannot
 	// detach; the server expires the attachment after the device goes inactive.
 	defer func() {
-		if ctx.Err() != nil && a.DeliveryAdapter {
+		if ctx.Err() == nil {
+			return
+		}
+		r.abandonHeld(context.WithoutCancel(ctx))
+		if a.DeliveryAdapter {
 			r.detachAll(context.WithoutCancel(ctx))
 		}
 	}()
@@ -219,7 +226,11 @@ func (a *Adapter) Run(ctx context.Context) error {
 	}
 	var commands <-chan Command
 	initialized := false
+	var retryHeld <-chan time.Time
 	for {
+		if len(r.held) > 0 && retryHeld == nil {
+			retryHeld = time.After(heldRetryInterval)
+		}
 		select {
 		case <-runCtx.Done():
 			return runCtx.Err()
@@ -237,6 +248,14 @@ func (a *Adapter) Run(ctx context.Context) error {
 				commands = a.sink.Commands()
 				initialized = true
 			}
+			if err := r.flushHeld(runCtx); err != nil {
+				return err
+			}
+		case <-retryHeld:
+			retryHeld = nil
+			if err := r.flushHeld(runCtx); err != nil {
+				return err
+			}
 		case <-starts:
 			if err := r.reconcile(runCtx, latest); err != nil {
 				return err
@@ -247,12 +266,8 @@ func (a *Adapter) Run(ctx context.Context) error {
 				commands = nil
 				continue
 			}
-			if err := r.execute(runCtx, command); err != nil {
-				if errors.Is(err, herdr.ErrRejected) && runCtx.Err() == nil {
-					a.Logger.Warn("herdr-core rejected an Outpost command", "command", command.ID, "type", command.Type, "error", err)
-					continue
-				}
-				return fmt.Errorf("command %q (%s): %w", command.ID, command.Type, err)
+			if err := r.accept(runCtx, command); err != nil {
+				return err
 			}
 		}
 	}
@@ -504,7 +519,7 @@ func (r *runner) execute(ctx context.Context, command Command) error {
 		return fmt.Errorf("revalidate pane %q: %w", target.PaneID, err)
 	}
 	if live.PaneID != target.PaneID || live.Agent != target.Agent || live.TerminalID != target.TerminalID || id != command.SessionID {
-		return fmt.Errorf("pane %q no longer identifies session %q", target.PaneID, command.SessionID)
+		return targetChangedError{pane: target.PaneID, session: command.SessionID}
 	}
 	if command.Type == outpost.CommandMessage {
 		if err := r.adapter.source.Prompt(ctx, target.PaneID, text); err != nil {

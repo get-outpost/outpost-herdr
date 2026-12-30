@@ -23,6 +23,8 @@ type fakeCore struct {
 	subscribe int
 	errors    map[string]string // method -> data.kind
 	generate  int
+	outcomes  []string // terminal.interrupt outcomes in order; then "stopped"
+	stopKey   string   // terminal.interrupt key; "esc" when empty
 }
 
 type call struct {
@@ -34,6 +36,8 @@ type fakeConn struct {
 	core *fakeCore
 	rw   net.Conn
 	wmu  sync.Mutex
+
+	subscribed bool // serve goroutine only
 }
 
 func newFakeCore(t *testing.T, terminals ...Terminal) *fakeCore {
@@ -74,6 +78,11 @@ func (c *fakeConn) serve() {
 		if json.Unmarshal(scanner.Bytes(), &request) != nil {
 			return
 		}
+		if c.subscribed {
+			// Like hc 0.1.23, a subscribed connection only streams events.
+			continue
+		}
+		c.subscribed = request.Method == "events.subscribe"
 		core := c.core
 		core.mu.Lock()
 		core.calls = append(core.calls, call{Method: request.Method, Params: request.Params})
@@ -116,7 +125,14 @@ func (c *fakeConn) result(method string, params map[string]any) any {
 	case "terminal.send":
 		return map[string]any{"turn": 1, "started": true}
 	case "terminal.interrupt":
-		return map[string]any{"outcome": "stopped", "key": "esc"}
+		outcome, key := "stopped", "esc"
+		if len(core.outcomes) > 0 {
+			outcome, core.outcomes = core.outcomes[0], core.outcomes[1:]
+		}
+		if core.stopKey != "" {
+			key = core.stopKey
+		}
+		return map[string]any{"outcome": outcome, "key": key}
 	case "file.read":
 		machine, _ := params["on"].(string)
 		path, _ := params["path"].(string)

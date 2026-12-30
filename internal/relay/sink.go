@@ -427,7 +427,7 @@ func (s *Sink) dispatch(ctx context.Context, event *outpost.Envelope) bool {
 		pending := make(chan struct{})
 		s.localPending = pending
 		s.localMu.Unlock()
-		command := adapter.Command{ID: event.ID, Type: event.Type, SessionID: event.SessionID, Payload: payload}
+		command := adapter.Command{ID: event.ID, Type: event.Type, SessionID: event.SessionID, Payload: payload, Expires: event.TS.Add(s.options.CommandMaxAge)}
 		timer := time.NewTimer(remaining)
 		select {
 		case s.commands <- command:

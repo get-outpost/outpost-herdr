@@ -223,7 +223,7 @@ func TestRPCApplicationErrorsAreRejectionsAndSendIsNeverReplayed(t *testing.T) {
 	t.Cleanup(source.Close)
 	err := source.Prompt(context.Background(), "t1", "hi")
 	var rpc *RPCError
-	if !errors.As(err, &rpc) || rpc.Kind != "blocked" || !errors.Is(err, herdr.ErrRejected) {
+	if !errors.As(err, &rpc) || rpc.Kind != "blocked" || !errors.Is(err, herdr.ErrRejected) || !errors.Is(err, herdr.ErrBlocked) {
 		t.Fatalf("Prompt error = %v", err)
 	}
 	if n := len(core.callsTo("terminal.send")); n != 1 {
@@ -351,5 +351,52 @@ func waitFor(t *testing.T, condition func() bool) {
 			t.Fatal("condition not reached")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestTitleEventRefreshesWithoutLosingTheStream(t *testing.T) {
+	isolated(t)
+	core := newFakeCore(t, agentTerminal("t1", "pi", "idle"))
+	w := watch(t, NewSource(core, Options{}))
+	w.next(t)
+	renamed := agentTerminal("t1", "pi", "working")
+	renamed.Title = "Renamed"
+	core.set(renamed)
+	core.event("t1", "title", map[string]any{"title": "Renamed"})
+	if agents := w.next(t).Agents; len(agents) != 1 || agents[0].Title != "Renamed" || agents[0].AgentStatus != "working" {
+		t.Fatalf("title refresh = %#v", agents)
+	}
+	if n := core.subscribeCount(); n != 1 {
+		t.Fatalf("title event caused a resubscribe: %d subscriptions", n)
+	}
+}
+
+func TestInterruptRepeatsOnlyAnIneffectiveEsc(t *testing.T) {
+	for name, test := range map[string]struct {
+		outcomes []string
+		key      string
+		presses  int
+		rejected bool
+	}{
+		"first esc works":          {presses: 1},
+		"esc left vim insert mode": {outcomes: []string{"still_working"}, presses: 2},
+		"esc never works":          {outcomes: []string{"still_working", "still_working"}, presses: 2, rejected: true},
+		"ctrl+c is not repeated":   {outcomes: []string{"still_working"}, key: "ctrl+c", presses: 1, rejected: true},
+		"unknown is not repeated":  {outcomes: []string{"unknown"}, presses: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolated(t)
+			core := newFakeCore(t, agentTerminal("t1", "claude-code", "working"))
+			core.outcomes, core.stopKey = test.outcomes, test.key
+			source := NewSource(core, Options{})
+			t.Cleanup(source.Close)
+			err := source.Interrupt(context.Background(), "t1")
+			if errors.Is(err, herdr.ErrRejected) != test.rejected || (err != nil) != test.rejected {
+				t.Fatalf("Interrupt error = %v", err)
+			}
+			if n := len(core.callsTo("terminal.interrupt")); n != test.presses {
+				t.Fatalf("stop key presses = %d, want %d", n, test.presses)
+			}
+		})
 	}
 }

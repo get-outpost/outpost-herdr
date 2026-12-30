@@ -4,6 +4,7 @@ package adapter
 import (
 	"context"
 	"sync"
+	"time"
 )
 
 // Event is an Outpost session event, independent of a server transport.
@@ -21,6 +22,10 @@ type Command struct {
 	SessionID string         `json:"session_id"`
 	Payload   map[string]any `json:"payload,omitempty"`
 	Enc       string         `json:"enc,omitempty"`
+
+	// Expires is when a message becomes too old to deliver. Zero means the
+	// sink sets no limit.
+	Expires time.Time `json:"-"`
 }
 
 // Sink publishes events and delivers commands. Publish must respect ctx, and
